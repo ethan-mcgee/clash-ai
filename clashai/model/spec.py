@@ -29,6 +29,10 @@ class Spec:
     vocab_hash: str = ""
     header: dict[str, list[int]] = field(init=False, repr=False)
     entity: dict[str, int] = field(init=False, repr=False)
+    columns: dict[str, slice] = field(init=False, repr=False)
+    """Each header field's columns as a slice, for indexing tensors: a list of columns is copied
+    to the device on every use, which a recorded CUDA graph cannot do. Every field's columns are
+    evenly spaced (repeated groups such as the pending plays), so a slice with a step holds them."""
 
     def __post_init__(self):
         header = defaultdict(list)
@@ -36,6 +40,12 @@ class Spec:
             header[name].append(i)
         self.header = dict(header)
         self.entity = {n: i for i, n in enumerate(self.entity_fields)}
+        self.columns = {}
+        for name, cols in self.header.items():
+            step = cols[1] - cols[0] if len(cols) > 1 else 1
+            if cols != list(range(cols[0], cols[-1] + 1, step)):
+                raise ValueError(f"header field {name}'s columns are not evenly spaced: {cols}")
+            self.columns[name] = slice(cols[0], cols[-1] + 1, step)
 
     @classmethod
     def from_metadata(cls, metadata: dict) -> Spec:
@@ -99,9 +109,13 @@ class Spec:
 
     def mirror(self, header, entities, valid, mask, actions):
         """Each row reflected left to right (see clashai.sim.mirror for the rule); new tensors."""
-        header, entities = header.clone(), entities.clone()
-        w = self.width
-        h, e = self.header, self.entity
+        return (self.mirror_header(header), self.mirror_entities(entities, valid),
+                self.mirror_mask(mask), self.mirror_actions(actions))
+
+    def mirror_header(self, header: torch.Tensor) -> torch.Tensor:
+        header = header.clone()
+        w, h = self.width, self.header
+        h = self.columns
         pend_x, pend_card = h["pending_x"], h["pending_card"]
         header[:, pend_x] = torch.where(header[:, pend_card] >= 0, w - header[:, pend_x],
                                         header[:, pend_x])
@@ -109,8 +123,15 @@ class Spec:
         header[:, play_x] = torch.where(header[:, play_x] != -1, w - header[:, play_x],
                                         header[:, play_x])
         for left, right in TOWER_SWAP:
-            a, b = h[left][0], h[right][0]
-            header[:, [a, b]] = header[:, [b, a]]
+            a, b = self.header[left][0], self.header[right][0]
+            first = header[:, a].clone()
+            header[:, a] = header[:, b]
+            header[:, b] = first
+        return header
+
+    def mirror_entities(self, entities: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        entities = entities.clone()
+        w, e = self.width, self.entity
         x, tx, ax, ay = e["x"], e["target_x"], e["aim_x"], e["aim_y"]
         entities[..., x] = torch.where(valid, w - entities[..., x], entities[..., x])
         has_target = valid & (entities[..., e["target"]] >= 0)
@@ -118,10 +139,12 @@ class Spec:
         aimed = valid & ((entities[..., ax] != 0) | (entities[..., ay] != 0)) & (entities[..., ax] != -1)
         entities[..., ax] = torch.where(aimed, w - entities[..., ax], entities[..., ax])
         entities[..., e["dx"]] = torch.where(valid, -entities[..., e["dx"]], entities[..., e["dx"]])
+        return entities
+
+    def mirror_mask(self, mask: torch.Tensor) -> torch.Tensor:
         plays = mask[:, 1:self.first_ability].view(-1, self.hand_slots, self.rows, self.cols)
-        mask = torch.cat([mask[:, :1], plays.flip(-1).reshape(len(mask), -1),
+        return torch.cat([mask[:, :1], plays.flip(-1).reshape(len(mask), -1),
                           mask[:, self.first_ability:]], 1)
-        return header, entities, mask, self.mirror_actions(actions)
 
     def mirror_actions(self, actions: torch.Tensor) -> torch.Tensor:
         """Each action reflected left to right: a play's tile column flips; others are kept.
