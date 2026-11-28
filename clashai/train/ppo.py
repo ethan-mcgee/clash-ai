@@ -56,6 +56,7 @@ import torch
 
 from .. import paths
 from ..decks import PIGGIES_EQ
+from ..model.grouped import encode_groups, seat_groups
 from ..model.policy import load_net
 from ..model.spec import unpack_masks
 from ..sim.env import make_vector
@@ -71,19 +72,6 @@ TOWERS = ("king", "left", "right")
 
 
 # -- the network on observations --------------------------------------------------------------
-
-
-def seat_inputs(obs: np.ndarray, spec, max_entities: int, device):
-    """Header, entities and their validity for ``(B, seat_ints)`` observations, on ``device``;
-    entities are cut to the fullest row, rounded up to 16."""
-    hi, ei = spec.header_ints, spec.entity_ints
-    counts = np.minimum(obs[:, spec.header["entity_count"][0]], max_entities)
-    width = min(max(16, -(-int(counts.max(initial=1)) // 16) * 16), max_entities)
-    ents = obs[:, hi:hi + width * ei].reshape(len(obs), width, ei)
-    valid = np.arange(width)[None, :] < counts[:, None]
-    return (torch.from_numpy(np.ascontiguousarray(obs[:, :hi])).to(device),
-            torch.from_numpy(np.ascontiguousarray(ents)).to(device),
-            torch.from_numpy(valid).to(device))
 
 
 def _type_logits(net, out, mask):
@@ -290,6 +278,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--pool", type=int, default=5, help="recent snapshots the mirror games draw on")
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--compile", action="store_true",
+                   help="compile the trunk of the learner, the critic and the reference with "
+                        "torch.compile (needs Triton; the first iteration then takes minutes)")
     p.add_argument("--device", default="cuda", help="cpu for a small trial without the GPU")
     args = p.parse_args(argv)
     if args.eval_seeds and args.eval_every % args.snapshot_every:
@@ -433,12 +424,45 @@ def main(argv: list[str] | None = None) -> None:
     t_start = time.time()
     arange = np.arange(n)
 
+    encoders: dict = {}
+
+    def encoder(model):
+        """The model's trunk, compiled with --compile for the learner, the critic and the
+        reference (snapshots, a few games each, run uncompiled rather than each compiled anew)."""
+        if not args.compile or not any(model is m for m in (net, critic_net, reference)):
+            return model.encode
+        if id(model) not in encoders:
+            # One compiled version per model, unit-count width and train or eval mode (dropout):
+            # about 15, past dynamo's default limit of 8 a function, beyond which it silently
+            # runs the rest uncompiled.
+            torch._dynamo.config.recompile_limit = max(64, torch._dynamo.config.recompile_limit)
+            # Only the batch is variable (marked in encode_groups); each width is compiled apart.
+            # Left on, dynamo makes the width variable too after its second one, and the kernels
+            # it builds then mishandle widths (PyTorch 2.10: a stride assertion, then a crash).
+            torch._dynamo.config.automatic_dynamic_shapes = False
+            encoders[id(model)] = torch.compile(model.encode)
+        return encoders[id(model)]
+
+    def run(model, header, groups, inverse, memory=None):
+        """The network's output on observations split by seat_groups (see clashai.model.grouped:
+        the same output as on the batch padded to its fullest row, for less work)."""
+        encode = encoder(model)
+        compiled = None if encode == model.encode else encode
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_gpu):
+            return model.heads(encode_groups(model, header, groups, inverse, compiled), memory)
+
+    def release_gpu_cache():
+        """Hand the GPU memory PyTorch keeps cached back between the rollout and the update.
+        Windows counts a process's GPU memory against its commit limit (RAM + page file), so a
+        cache holding each phase's peak at once can starve the engine of memory: it then stalls
+        on page faults (measured: the engine's share of an iteration from 3 s to 25-50 s)."""
+        if on_gpu:
+            torch.cuda.empty_cache()
+
     def forward(model, obs, memory=None):
         """The network's output on observations, and the header it saw."""
-        h, e, valid = seat_inputs(obs, spec, k, device)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_gpu):
-            out = model(h, e, valid, memory)
-        return out, h
+        header, groups, inverse = seat_groups(obs, spec, k, device)
+        return run(model, header, groups, inverse, memory), header
 
     @torch.no_grad()
     def values_of(obs: np.ndarray) -> np.ndarray:
@@ -598,6 +622,7 @@ def main(argv: list[str] | None = None) -> None:
                     pending[i] = nxt
                     restarting[i] = True
             rollout_s = time.time() - t0
+            release_gpu_cache()
 
             # The critic values every row in one pass, and the battles as the rollout leaves them.
             flat = {key: val.reshape(steps * n, *val.shape[2:]) for key, val in buf.items()}
@@ -649,12 +674,11 @@ def main(argv: list[str] | None = None) -> None:
                         return batch_memory(flat, idx, len(pick),
                                             (states[0][j, i], states[1][j, i]), device)
 
-                    h, e, valid = seat_inputs(obs_flat[idx], spec, k, device)
+                    grouped = seat_groups(obs_flat[idx], spec, k, device)
                     target = torch.from_numpy(ret_f[idx]).to(device)
+                    out_c = run(critic_net, *grouped, memory_of(critic_net, crit_state))
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_gpu):
-                        value = critic(critic_net, critic_net(h, e, valid,
-                                                              memory_of(critic_net, crit_state)),
-                                       1.0) * value_scale
+                        value = critic(critic_net, out_c, 1.0) * value_scale
                     v_loss = mean((value - target) ** 2)
                     critic_opt.zero_grad(set_to_none=True)
                     v_loss.backward()
@@ -672,9 +696,9 @@ def main(argv: list[str] | None = None) -> None:
                         spread = torch.sqrt((w * (a - centre) ** 2).sum()
                                             / (total - 1).clamp(min=1))
                         a = (a - centre) / (spread + 1e-8)
+                        out_p = run(net, *grouped, memory_of(net, own_state))
                         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_gpu):
-                            logp, entropy = evaluate_actions(
-                                net, net(h, e, valid, memory_of(net, own_state)), mask, acts_t)
+                            logp, entropy = evaluate_actions(net, out_p, mask, acts_t)
                         logp = torch.where(w > 0, logp, old)  # a restart step: ratio 1, no part
                         ratio = torch.exp(logp - old)
                         pg = -mean(torch.min(ratio * a,
@@ -696,6 +720,7 @@ def main(argv: list[str] | None = None) -> None:
                             stats[key] = stats.get(key, 0.0) + float(val)
                         stats["_n"] = stats.get("_n", 0) + 1
             update_s = time.time() - t1
+            release_gpu_cache()
             nb = max(1, stats.pop("_n", 1))
             stats = {key: val / nb for key, val in stats.items()}
             used_kl_coef = kl_coef
