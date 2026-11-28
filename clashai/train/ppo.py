@@ -10,7 +10,12 @@ from a random seat in ``--envs`` battles at once. Every game draws its opponent:
   never a held-out one, weighted toward those it loses to), piloted by the reference network
   (``--reference``, the generalist), frozen;
 - or, with probability ``--mirror-share``, Piggies EQ piloted by one of the learner's own recent
-  snapshots, so it also plays against what it is becoming.
+  snapshots, so it also plays against what it is becoming;
+- or, with probability ``--self-play-share``, self-play across decks: the learner plays Piggies EQ
+  (with probability ``--self-play-focus``) or a deck drawn from the replays, against a recent
+  snapshot of itself piloting another drawn deck. The learner then also learns other decks, so its
+  snapshots are an opponent that keeps improving across the metagame (FirstLight_CR's General
+  agent trained on about half self-play). These games stay out of the league's matchup counts.
 
 Each decision's reward is the game's result at its end (+1, -1, 0 for a draw) plus potential-based
 shaping, ``gamma * phi(next) - phi(now)`` with ``phi = --shaping * (own tower share - enemy tower
@@ -27,7 +32,9 @@ iteration to hold that divergence near ``--kl-target``.
 Every ``--eval-every`` iterations after the warm-up, the snapshot plays a short scorecard
 (``--eval-seeds`` seeds against each reference deck, piloted by the reference), and the best is
 copied to ``best.pt``: the training
-score drifts with the league's draws, the scorecard does not.
+score drifts with the league's draws, the scorecard does not. With ``--patience``, the run stops
+after that many scorecards in a row without beating the best by ``--min-gain``. ``--hours``
+counts the whole run, across resumes.
 
 A recurrent network (the learner, the reference, a snapshot or the critic) keeps its core's state
 and the seat's own history per battle while the games are played (:class:`clashai.train.recurrent.Seats`),
@@ -74,6 +81,8 @@ TOWERS = ("king", "left", "right")
 
 # -- the network on observations --------------------------------------------------------------
 
+
+LEAGUE, MIRROR, SELF_PLAY = 0, 1, 2  # a game's opponent: see the module notes
 
 def _type_logits(net, out, mask):
     type_mask = net.spec.type_mask(mask)
@@ -268,6 +277,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--critic-warmup", type=int, default=30,
                    help="iterations at the start that train the critic alone, the policy frozen")
     p.add_argument("--mirror-share", type=float, default=0.1)
+    p.add_argument("--self-play-share", type=float, default=0.0,
+                   help="share of games against the learner's own snapshots across decks")
+    p.add_argument("--self-play-focus", type=float, default=0.3,
+                   help="share of the self-play games in which the learner plays Piggies EQ (the "
+                        "rest, a deck drawn as often as Piggies EQ meets it in the replays)")
+    p.add_argument("--patience", type=int, default=0,
+                   help="stop after this many in-run scorecards without a new best (0: never)")
+    p.add_argument("--min-gain", type=float, default=0.01,
+                   help="how far a scorecard must beat the best to count as one for --patience")
     p.add_argument("--hard-share", type=float, default=0.5,
                    help="share of games drawn toward lost matchups (the rest by replay frequency)")
     p.add_argument("--snapshot-every", type=int, default=20)
@@ -284,6 +302,10 @@ def main(argv: list[str] | None = None) -> None:
                         "torch.compile (needs Triton; the first iteration then takes minutes)")
     p.add_argument("--device", default="cuda", help="cpu for a small trial without the GPU")
     args = p.parse_args(argv)
+    if args.mirror_share + args.self_play_share > 1:
+        raise SystemExit("--mirror-share and --self-play-share add up to more than 1")
+    if args.patience and not args.eval_seeds:
+        raise SystemExit("--patience needs the in-run scorecard (--eval-seeds)")
     if args.eval_seeds and args.eval_every % args.snapshot_every:
         raise SystemExit("--eval-every must be a multiple of --snapshot-every: it scores snapshots")
 
@@ -331,6 +353,8 @@ def main(argv: list[str] | None = None) -> None:
     start_iter = 0
     kl_coef = args.kl_coef
     best_eval = -1.0
+    best_mark, stale = -1.0, 0  # for --patience: the best by --min-gain, and scorecards since
+    elapsed = 0.0
     if resume:
         opt.load_state_dict(resume["optimizer"])
         critic_opt.load_state_dict(resume["critic_optimizer"])
@@ -338,6 +362,8 @@ def main(argv: list[str] | None = None) -> None:
         start_iter = resume["iteration"] + 1
         kl_coef = resume["kl_coef"]
         best_eval = resume.get("best_eval", -1.0)
+        best_mark, stale = resume.get("best_mark", best_eval), resume.get("stale", 0)
+        elapsed = resume.get("elapsed_s", 0.0)
     pool = sorted(str(f) for f in (out_dir / "pool").glob("iter_*.pt"))
     (out_dir / "args.json").write_text(json.dumps(vars(args), indent=1))
     print(f"{len(decks)} opponent decks ({sum(d.met for d in decks):,} games in the replays; "
@@ -354,25 +380,37 @@ def main(argv: list[str] | None = None) -> None:
 
     # Each battle's current game: the learner's seat, its opponent and how it was drawn.
     seat = rng.integers(0, 2, n)
-    deck = np.full(n, -1)          # league deck index, -1 for a mirror game
+    deck = np.full(n, -1)          # the opponent's deck in the league, -1 for Piggies EQ
+    own_deck = np.full(n, -1)      # the learner's deck in the league, -1 for Piggies EQ
+    kind = np.zeros(n, np.int64)   # LEAGUE, MIRROR or SELF_PLAY
     pilot = [reference_path] * n
     weight = np.ones(n)            # replay frequency / draw probability, for the weighted score
+    replay_freq = league.met / league.met.sum()
 
     def draw(i):
-        """The next game of battle ``i``: its seat, opponent deck and pilot."""
-        if rng.random() < args.mirror_share:
+        """The next game of battle ``i``: (seat, opponent deck, pilot, weight, learner's deck,
+        kind)."""
+        u = rng.random()
+        seat_i = int(rng.integers(0, 2))
+        if u < args.mirror_share + args.self_play_share:
             snapshots = pool[-args.pool:] or [str(init)]
-            return (int(rng.integers(0, 2)), -1, snapshots[rng.integers(len(snapshots))], 0.0)
+            snap = snapshots[rng.integers(len(snapshots))]
+            if u < args.mirror_share:
+                return seat_i, -1, snap, 0.0, -1, MIRROR
+            mine = -1 if rng.random() < args.self_play_focus else \
+                int(rng.choice(len(decks), p=replay_freq))
+            return seat_i, int(rng.choice(len(decks), p=replay_freq)), snap, 0.0, mine, SELF_PLAY
         probs = league_probs[0]
         d = int(rng.choice(len(decks), p=probs))
-        freq = decks[d].met / league.met.sum()
-        return int(rng.integers(0, 2)), d, reference_path, freq / probs[d]
+        return seat_i, d, reference_path, replay_freq[d] / probs[d], -1, LEAGUE
 
-    def decks_for(i, seat_i, d):
-        opp = (list(PIGGIES_EQ.cards), piggies_slots) if d < 0 else \
+    def deck_of(d):
+        return (list(PIGGIES_EQ.cards), piggies_slots) if d < 0 else \
             (list(decks[d].cards), list(decks[d].slots))
-        own = (list(PIGGIES_EQ.cards), piggies_slots)
-        return (own, opp) if seat_i == 0 else (opp, own)
+
+    def decks_for(i, seat_i, d, mine=-1):
+        opp, me = deck_of(d), deck_of(mine)
+        return (me, opp) if seat_i == 0 else (opp, me)
 
     league_probs = [league.probabilities()]  # refreshed each iteration
     games = [draw(i) for i in range(n)]
@@ -380,7 +418,9 @@ def main(argv: list[str] | None = None) -> None:
     deck = np.array([g[1] for g in games])
     pilot = [g[2] for g in games]
     weight = np.array([g[3] for g in games])
-    sides = [decks_for(i, seat[i], deck[i]) for i in range(n)]
+    own_deck = np.array([g[4] for g in games])
+    kind = np.array([g[5] for g in games])
+    sides = [decks_for(i, seat[i], deck[i], own_deck[i]) for i in range(n)]
     v.reset(rng.integers(EVAL_SEEDS[1] + 1, 2**31 - 1, n).tolist(),
             [sd[0][0] for sd in sides], [sd[1][0] for sd in sides],
             [sd[0][1] for sd in sides], [sd[1][1] for sd in sides])
@@ -422,7 +462,7 @@ def main(argv: list[str] | None = None) -> None:
     crit = [torch.zeros(n, max(1, critic_net.config.lstm), device=device) for _ in range(2)]
     log = open(out_dir / "metrics.jsonl", "a", encoding="utf-8")
     evals = open(out_dir / "evals.jsonl", "a", encoding="utf-8")
-    t_start = time.time()
+    t_start = time.time() - elapsed  # --hours counts the whole run
     arange = np.arange(n)
 
     encoders: dict = {}
@@ -526,6 +566,7 @@ def main(argv: list[str] | None = None) -> None:
             net.eval()
             finished = []  # (score, deck, weight, ticks) of the league games, mirror games apart
             mirror_scores = []
+            self_play = []  # (score, the learner played Piggies EQ) of the self-play games
             plays = 0
             for t in range(steps):
                 obs_all = v.observations
@@ -601,7 +642,7 @@ def main(argv: list[str] | None = None) -> None:
                 buf["dones"][t] = dones
                 # Battles restarted by this step start the game drawn for them.
                 for i in np.flatnonzero(restarting):
-                    seat[i], deck[i], pilot[i], weight[i] = pending.pop(i)
+                    seat[i], deck[i], pilot[i], weight[i], own_deck[i], kind[i] = pending.pop(i)
                 for seats in (seats_own, seats_shadow, seats_opp):  # their next row starts a game
                     seats.restart(np.flatnonzero(restarting))
                 restarting[:] = False
@@ -611,14 +652,16 @@ def main(argv: list[str] | None = None) -> None:
                         score = 1.0 if winner == seat[i] else 0.0 if winner == 1 - seat[i] \
                             else 0.5 if winner == s.winner_draw else None
                         if score is not None:
-                            if deck[i] >= 0:
+                            if kind[i] == LEAGUE:
                                 league.record(int(deck[i]), score)
                                 finished.append((score, int(deck[i]), weight[i],
                                                  int(v.infos[i, s.info["tick"]])))
-                            else:
+                            elif kind[i] == MIRROR:
                                 mirror_scores.append(score)
+                            else:
+                                self_play.append((score, bool(own_deck[i] < 0)))
                     nxt = draw(i)
-                    (d0, s0), (d1, s1) = decks_for(i, nxt[0], nxt[1])
+                    (d0, s0), (d1, s1) = decks_for(i, nxt[0], nxt[1], nxt[4])
                     v.set_decks(i, d0, d1, s0, s1)
                     pending[i] = nxt
                     restarting[i] = True
@@ -747,6 +790,9 @@ def main(argv: list[str] | None = None) -> None:
                 "score_by_frequency": float((scores * w).sum() / w.sum()) if len(scores) else None,
                 "mirror_games": len(mirror_scores),
                 "mirror_score": float(np.mean(mirror_scores)) if mirror_scores else None,
+                "self_play_games": len(self_play),
+                "self_play_piggies_games": int(sum(p for _, p in self_play)),
+                "self_play_score": float(np.mean([x for x, _ in self_play])) if self_play else None,
                 "game_seconds": float(np.mean([f[3] for f in finished]) / 20) if finished else None,
                 "plays_per_minute": plays / max(1, int(live.sum())) * 240,
                 "explained_variance": ev, "result_sign_acc": win_sign, "result_mse": win_mse,
@@ -758,7 +804,10 @@ def main(argv: list[str] | None = None) -> None:
             fmt = lambda x, f="{:.3f}": "-" if x is None else f.format(x)
             print(f"iter {it}: {len(finished)} games, score {fmt(row['score'])} "
                   f"(by frequency {fmt(row['score_by_frequency'])}), mirror "
-                  f"{fmt(row['mirror_score'])} of {len(mirror_scores)}; critic: value loss "
+                  f"{fmt(row['mirror_score'])} of {len(mirror_scores)}"
+                  + (f", self-play {fmt(row['self_play_score'])} of {len(self_play)}"
+                     if args.self_play_share else "")
+                  + "; critic: value loss "
                   f"{stats.get('value_loss', 0):.4f}, ev {ev:.2f}, result sign "
                   f"{fmt(win_sign, '{:.0%}')}, result mse {fmt(win_mse)}"
                   + (" [critic warm-up]" if warm else
@@ -770,7 +819,8 @@ def main(argv: list[str] | None = None) -> None:
             state = {"model": net.state_dict(), "description": net.describe(), "step": it,
                      "metadata": metadata, "optimizer": opt.state_dict(),
                      "critic": critic_net.state_dict(), "critic_optimizer": critic_opt.state_dict(),
-                     "kl_coef": kl_coef, "best_eval": best_eval,
+                     "kl_coef": kl_coef, "best_eval": best_eval, "best_mark": best_mark,
+                     "stale": stale, "elapsed_s": time.time() - t_start,
                      "league": league.state_dict(), "iteration": it, "reference": reference_path,
                      "args": vars(args)}
             torch.save(state, out_dir / "last.pt")
@@ -788,7 +838,17 @@ def main(argv: list[str] | None = None) -> None:
                         best_eval = score
                         shutil.copyfile(snap, out_dir / "best.pt")
                         print(f"  best so far: {snap.name} -> best.pt", flush=True)
-                    torch.save({**state, "best_eval": best_eval}, out_dir / "last.pt")
+                    if score > best_mark + args.min_gain:
+                        best_mark, stale = score, 0
+                    else:
+                        stale += 1
+                    torch.save({**state, "best_eval": best_eval, "best_mark": best_mark,
+                                "stale": stale}, out_dir / "last.pt")
+                    if args.patience and stale >= args.patience:
+                        print(f"stopping: {stale} scorecards without beating {best_mark:.3f} by "
+                              f"{args.min_gain}; the best is best.pt ({best_eval:.3f})",
+                              flush=True)
+                        break
             if args.hours and time.time() - t_start > args.hours * 3600:
                 print(f"stopping: {args.hours} h reached", flush=True)
                 break
