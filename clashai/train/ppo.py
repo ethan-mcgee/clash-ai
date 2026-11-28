@@ -46,6 +46,7 @@ A run writes ``<runs>/ppo/<name>/``: ``last.pt`` (with the optimiser and the lea
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import shutil
 import time
@@ -721,6 +722,13 @@ def main(argv: list[str] | None = None) -> None:
                         stats["_n"] = stats.get("_n", 0) + 1
             update_s = time.time() - t1
             release_gpu_cache()
+            # What survives an iteration (the networks, compiled code and its guards) is frozen out
+            # of Python's garbage collection: JPype runs a full collection whenever the JVM
+            # collects, which is often while the engine steps, and each one scans every object.
+            # With compiled code's objects that was about 1 s a collection, 22 of the engine's 25 s
+            # an iteration; frozen, a collection scans only what came since.
+            gc.collect()
+            gc.freeze()
             nb = max(1, stats.pop("_n", 1))
             stats = {key: val / nb for key, val in stats.items()}
             used_kl_coef = kl_coef
