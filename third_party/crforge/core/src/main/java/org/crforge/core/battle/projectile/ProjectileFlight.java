@@ -216,11 +216,9 @@ final class ProjectileFlight {
       WorldEntity target = p.getTarget();
       // A target someone else holds a lock on keeps out of the hook too: arriving on this step the
       // projectile does not hook it but ends as an ordinary arrival. The lock is asked again on
-      // each step; only the arrival's and a hooked step's answer count.
+      // each step; only the arrival's and a hooked step's answer count, so a lock gone by the
+      // arrival leaves the hook as any other.
       boolean held = world.hookTargetHeld(p);
-      if (held && !p.isHooked()) {
-        p.markTargetHeldInFlight();
-      }
       if (p.isHooked()) {
         if (p.getOwner().getView().getState() == GridEntityState.FOLLOWING_REMOVED_BUILDING) {
           // A hook on a building stands and drags its owner instead.
@@ -228,8 +226,12 @@ final class ProjectileFlight {
           dragsOwner = true;
         } else {
           if (held) {
-            // A pulled target someone else now holds is let go at once.
-            world.refuseLockedHook(p);
+            // A pulled target someone else now holds is let go at once: it no longer follows the
+            // hook, which is released, and the step goes on as any hooked step. A step that
+            // arrives back so ends as an ordinary arrival, the lock's answer keeping it from the
+            // hooked one: released again, which changes nothing, it lands at its aim and impacts.
+            world.letGoOfHeldTarget(p);
+            p.release();
           }
           if (target != null && data.dragBackAsAttractor()) {
             speed = attracted(target, speed, BattleWorld.HOOK_PULL_SPEED_FLOOR);
@@ -468,11 +470,6 @@ final class ProjectileFlight {
         p.release();
         impact(p, world);
       } else {
-        if (p.isTargetHeldInFlight()) {
-          // Held on an earlier step and no longer: the hook would take it, but no reference
-          // holds an arrival after the lock is gone.
-          world.refuseHookAfterLock(p);
-        }
         hook(p, world);
       }
       return;

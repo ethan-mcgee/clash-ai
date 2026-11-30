@@ -1594,17 +1594,23 @@ public class CharacterEntity extends WorldEntity {
    * <p>An object to force onto that flies is taunted onto as any other; the arming judges it by the
    * ground rule while FORCE_IS_AIR holds it in the air (see {@link TauntRun#arm}).
    *
-   * <p>Refused rather than guessed: a unit or one of its riders in a pathfinding state, a rider
-   * that already lists a run of the same row, and an object to force onto that is not in the
-   * battle. The arming reads no pathfinding state, and a run's step lets an underground unit go at
-   * once (see {@link TauntRun#update}), but no recording holds a taunt that starts on a unit in
-   * either pathfinding state; the hero Knight's taunting area passes underground units by.
+   * <p>A unit routing across underground, as a Mighty Miner switching lanes, is taunted as any
+   * unit: the arming reads no pathfinding state, and the run's next step lets it go at once (see
+   * {@link TauntRun#update}). The hero Knight's taunting area passes underground units by, so this
+   * happens only when its hit reaches a Mighty Miner still casting on the step its lane switch
+   * fires: the hit's taunt is queued and runs after the switch, later in the same step.
+   *
+   * <p>Refused rather than guessed: a unit tunnelling to its placement or routing across visible,
+   * or a rider in a pathfinding state, which no recording holds; a rider that already lists a run
+   * of the same row; and an object to force onto that is not in the battle.
    */
   @Override
   public ActionInstance taunt(Taunt action, ActionOwner instigator, ActionOwner forced, int phase) {
     String refused = null;
-    if (pathfinding() || riders().stream().anyMatch(CharacterEntity::pathfinding)) {
-      refused = "a pathfinding unit, which";
+    if (tunnelling() || ingamePathfinding() && getData().ingamePathfindVisible()) {
+      refused = "a unit tunnelling to its placement or routing across visible, which";
+    } else if (riders().stream().anyMatch(CharacterEntity::pathfinding)) {
+      refused = "a unit with a rider in a pathfinding state, which";
     } else if (riders().stream().anyMatch(rider -> rider.listsRunOf(action))) {
       refused = "a rider that lists a run of it already, which";
     } else if (!(forced instanceof WorldEntity)) {
@@ -1628,7 +1634,7 @@ public class CharacterEntity extends WorldEntity {
     return run;
   }
 
-  /** Whether the unit is in a pathfinding state, which a taunt does not model. */
+  /** Whether the unit is in a pathfinding state, which a taunt on its carrier does not model. */
   private boolean pathfinding() {
     int state = getView().getState();
     return state == GridEntityState.SPAWN_PATHFIND || state == GridEntityState.INGAME_PATHFIND;
@@ -3939,11 +3945,7 @@ public class CharacterEntity extends WorldEntity {
         != 0) {
       return false;
     }
-    if (ability.buff() != null
-        || ability.areaEffectObject() != null
-        || ability.onActivationAction() != null
-        || ability.switchLanes()
-        || ability.activationSpawnCharacter() != null) {
+    if (hasEffect(ability)) {
       return true;
     }
     // An ability that only dashes waits for a reference within its dash range.
@@ -3954,6 +3956,19 @@ public class CharacterEntity extends WorldEntity {
     int squared =
         FixedMath.squaredDistance(getView().getX(), getView().getY(), reference.x(), reference.y());
     return squared <= ability.dashRange() * ability.dashRange();
+  }
+
+  /**
+   * Whether the ability does something as it fires that opens its gate without a dash: it buffs the
+   * unit, creates an area effect, runs an activation action, switches lanes or leaves a character
+   * behind.
+   */
+  private static boolean hasEffect(AbilityData ability) {
+    return ability.buff() != null
+        || ability.areaEffectObject() != null
+        || ability.onActivationAction() != null
+        || ability.switchLanes()
+        || ability.activationSpawnCharacter() != null;
   }
 
   /**
@@ -4018,7 +4033,9 @@ public class CharacterEntity extends WorldEntity {
    * first visit the gate opens, without that tag. A unit without an ability does nothing. An
    * ability whose columns the battle does not model, or that keeps a buff on a unit waiting to
    * cast, is refused, and so is a lane switch for a row that stays visible while it routes across,
-   * which no reference holds.
+   * which no reference holds. So is an ability with none of the effects the gate counts and no
+   * dash: its gate would never open, the request left pending for good, and no row of the tables
+   * has that shape.
    */
   public void requestAbility() {
     AbilityData ability = getData().ability();
@@ -4042,6 +4059,10 @@ public class CharacterEntity extends WorldEntity {
               + " casts "
               + ability.name()
               + " and stays visible as it routes across, which is not modelled");
+    }
+    if (!hasEffect(ability) && ability.dashRange() < 1) {
+      throw new UnsupportedOperationException(
+          name() + " casts " + ability.name() + " with no effect and no dash, not modelled");
     }
     boolean now = abilityGate();
     world.getEvents().abilityRequested(this, now);
