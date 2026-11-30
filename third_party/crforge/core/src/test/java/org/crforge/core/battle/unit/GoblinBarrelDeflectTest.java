@@ -7,7 +7,6 @@
 package org.crforge.core.battle.unit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.crforge.core.battle.Shipped.actionNames;
 import static org.crforge.core.battle.Shipped.number;
 import static org.crforge.core.battle.Shipped.row;
@@ -31,7 +30,9 @@ import org.junit.jupiter.api.Test;
  * The Goblin Barrel turned around by an enemy Monk's Deflect. The barrel is cast by its king tower,
  * its root, and has no target nor a deflection behaviour: a deflection sends it, as it does a
  * spell-like projectile without a target, at the enemy crown tower nearest the Deflect, with no
- * target, for the Monk's side. Its impact there makes its Goblins for the Monk's side.
+ * target, for the Monk's side. Its impact there makes its Goblins for the Monk's side. Turned, its
+ * root is that Monk: an enemy Monk's Deflect that meets it again sends it back at the first Monk,
+ * or, once the first Monk has left, turns it where the first Monk turned it and ends its flight.
  */
 class GoblinBarrelDeflectTest {
 
@@ -74,12 +75,26 @@ class GoblinBarrelDeflectTest {
 
     final GameTables tables = GameData.tables();
     final BattleRecords records = new BattleRecords(tables);
-    final Standard1v1Battle match = new Standard1v1Battle(tables, LEVEL, false);
+    final Standard1v1Battle match;
     final List<Deflection> deflections = new ArrayList<>();
     final List<Spawned> spawned = new ArrayList<>();
     int ticks;
 
     Scene() {
+      this(Standard1v1Battle.PRINCESS_TOWERS);
+    }
+
+    /**
+     * A battle whose top side's towers are the given spawn group's, the bottom's the princess's.
+     */
+    Scene(String topTowers) {
+      match =
+          new Standard1v1Battle(
+              tables,
+              List.of(
+                  new Standard1v1Battle.Towers(Standard1v1Battle.PRINCESS_TOWERS, LEVEL, LEVEL),
+                  new Standard1v1Battle.Towers(topTowers, LEVEL, LEVEL)),
+              false);
       match
           .getWorld()
           .addObserver(
@@ -225,51 +240,157 @@ class GoblinBarrelDeflectTest {
 
   @Test
   @DisplayName(
-      "a Goblin Barrel already deflected that meets an enemy Deflect again is refused: its second"
-          + " turn-around, back at the Monk that turned it, is held by no recording")
-  void barrelDeflectedTwiceIsRefused() {
+      "a Goblin Barrel already deflected that meets an enemy Deflect again is sent back at the Monk"
+          + " that turned it, its target, for the second Monk's side; a third turn ends its flight"
+          + " and it lands nowhere")
+  void barrelDeflectedAgainIsSentBackAtTheMonkThatTurnedIt() {
     Scene scene = new Scene();
     // The bottom Monk stands by the enemy's left princess tower; the enemy's Monk stands between it
     // and that tower, where the turned barrel passes low on its way to the tower.
     CharacterEntity bottom = scene.monkWithDeflect(0, 3500, 23300);
     WorldEntity tower = scene.nearestCrownTower(1, 3500, 23300);
     int topY = (23300 + tower.getView().getY()) / 2;
-    scene.monkWithDeflect(1, tower.getView().getX(), topY);
+    CharacterEntity top = scene.monkWithDeflect(1, tower.getView().getX(), topY);
     scene.castBarrel(1, 3500, 23300);
-    assertThatThrownBy(
-            () -> {
-              while (scene.deflections.size() < 2) {
-                scene.step();
-              }
-            })
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("(" + BARREL + ") flies within")
-        .hasMessageContaining("whose deflection of it is not modelled");
-    assertThat(scene.deflections).hasSize(1);
+    while (scene.deflections.size() < 2) {
+      scene.step();
+    }
     assertThat(scene.deflections.get(0).parent()).isSameAs(bottom);
+    Deflection again = scene.deflections.get(1);
+    ProjectileEntity barrel = again.projectile();
+    assertThat(barrel.getData().name()).isEqualTo(BARREL);
+    assertThat(again.parent()).isSameAs(top);
+    assertThat(again.source()).as("sent back at the Monk that turned it").isSameAs(bottom);
+    assertThat(again.side()).isEqualTo(top.side());
+    assertThat(again.target()).isSameAs(bottom);
+    assertThat(again.aimX()).isEqualTo(bottom.getView().getX());
+    assertThat(again.aimY()).isEqualTo(bottom.getView().getY());
+    assertThat(barrel.isReleased()).isFalse();
+    // The bottom Monk's Deflect is still up: it turns the barrel a third time, past the most a
+    // projectile takes, which ends its flight; it lands nowhere and makes no Goblins.
+    while (!barrel.isReleased()) {
+      scene.step();
+    }
+    assertThat(scene.deflections).hasSize(3);
+    assertThat(scene.deflections.get(2).parent()).isSameAs(bottom);
+    assertThat(barrel.getDeflections())
+        .isEqualTo(scene.match.getWorld().globalNumber("MAX_DEFLECTION_TIMES") + 1);
+    for (int i = 0; i < 40; i++) {
+      scene.step();
+    }
+    assertThat(scene.spawned).isEmpty();
   }
 
   @Test
   @DisplayName(
-      "a Goblin Barrel turned by a Deflect nearer the enemy king tower than either enemy princess"
-          + " tower is refused: its turn at the king tower is held by no recording")
-  void barrelSentAtTheKingTowerIsRefused() {
+      "a Goblin Barrel turned by a Monk that has left the battle, met by an enemy Deflect, is"
+          + " turned at the point the first Monk turned it, for the second Monk's side, and its"
+          + " flight ends: it lands nowhere and makes no Goblins")
+  void barrelDeflectedAgainWithoutItsRootIsTurnedAtItsStartAndFinished() {
     Scene scene = new Scene();
-    // In front of the enemy's king tower, nearer it than either princess tower.
+    // The bottom Monk stands farther from the enemy's left princess tower, the enemy's Monk just
+    // in front of the tower: the turned barrel flies a while before it reaches the second Deflect.
+    CharacterEntity bottom = scene.monkWithDeflect(0, 3500, 19000);
+    WorldEntity tower = scene.nearestCrownTower(1, 3500, 19000);
+    CharacterEntity top =
+        scene.monkWithDeflect(1, tower.getView().getX(), tower.getView().getY() - 2000);
+    scene.castBarrel(1, 3500, 19000);
+    while (scene.deflections.isEmpty()) {
+      scene.step();
+    }
+    ProjectileEntity barrel = scene.deflections.get(0).projectile();
+    assertThat(barrel.getRoot()).isSameAs(bottom);
+    // Where the first turn launched it from: its start.
+    int startX = barrel.getStartX();
+    int startY = barrel.getStartY();
+    // The Monk that turned it leaves at once: the barrel flies on without a root owner. Its Deflect
+    // cuts the damage it takes, a kill's too, so kills of its whole hit points are queued until
+    // their sum gets through.
+    for (int i = 0; i < 20; i++) {
+      scene.match.getWorld().getHits().kill(bottom, null);
+    }
+    while (barrel.getRoot() != null) {
+      scene.step();
+    }
+    assertThat(scene.deflections).hasSize(1);
+    while (scene.deflections.size() < 2) {
+      scene.step();
+    }
+    Deflection again = scene.deflections.get(1);
+    assertThat(again.projectile()).isSameAs(barrel);
+    assertThat(again.parent()).isSameAs(top);
+    assertThat(again.source()).as("sent at nothing: it has no root to go back to").isNull();
+    assertThat(again.side()).isEqualTo(top.side());
+    assertThat(again.target()).isNull();
+    assertThat(again.aimX()).isEqualTo(startX);
+    assertThat(again.aimY()).isEqualTo(startY);
+    assertThat(barrel.isReleased()).as("its flight is ended").isTrue();
+    for (int i = 0; i < 40; i++) {
+      scene.step();
+    }
+    assertThat(scene.match.getWorld().getHolder().entities()).doesNotContain(barrel);
+    assertThat(scene.spawned).isEmpty();
+    assertThat(scene.deflections).hasSize(2);
+  }
+
+  /**
+   * A bottom Monk in front of the enemy's king tower, nearer it than either of the enemy's other
+   * crown towers, casts its Deflect, and the enemy casts a Goblin Barrel onto it: the barrel is
+   * sent, with no target, at the king tower's position, as at a princess tower, and its Goblins
+   * land there for the Monk's side.
+   */
+  private static void barrelIsSentAtTheKingTower(String topTowers) {
+    Scene scene = new Scene(topTowers);
+    // In front of the enemy's king tower, nearer it than either of its other crown towers.
     CharacterEntity monk = scene.monkWithDeflect(0, 9000, 25000);
     AreaEffectEntity deflect = scene.deflectOf(monk);
     WorldEntity king = scene.nearestCrownTower(1, deflect.getX(), deflect.getY());
     assertThat(king.getData().king()).as("the enemy king tower is the nearest here").isTrue();
     scene.castBarrel(1, 9000, 25000);
-    assertThatThrownBy(
-            () -> {
-              while (scene.deflections.isEmpty()) {
-                scene.step();
-              }
-            })
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("(" + BARREL + "), cast from the king tower")
-        .hasMessageContaining("at the king tower " + king.name() + ", which is not modelled");
-    assertThat(scene.deflections).isEmpty();
+    while (scene.deflections.isEmpty()) {
+      scene.step();
+    }
+    Deflection d = scene.deflections.get(0);
+    ProjectileEntity barrel = d.projectile();
+    assertThat(barrel.getData().name()).isEqualTo(BARREL);
+    assertThat(barrel.getRoot()).as("once turned, the Monk is its root").isSameAs(monk);
+    assertThat(d.parent()).isSameAs(monk);
+    assertThat(d.source()).as("sent at a point, not back at the king tower").isNull();
+    assertThat(d.side()).isEqualTo(monk.side());
+    assertThat(d.aimX()).isEqualTo(king.getView().getX());
+    assertThat(d.aimY()).isEqualTo(king.getView().getY());
+    assertThat(d.target()).isNull();
+    while (!barrel.isReleased()) {
+      scene.step();
+    }
+    scene.step();
+    // Its Goblins, as many as the row makes, land by the king tower for the Monk's side.
+    assertThat(scene.spawned)
+        .hasSize(number(row("projectiles", BARREL), "SpawnCharacterCount"))
+        .allSatisfy(
+            s -> {
+              assertThat(s.source()).isSameAs(barrel);
+              assertThat(s.child().getData().name())
+                  .isEqualTo(text(row("projectiles", BARREL), "SpawnCharacter"));
+              assertThat(s.child().side()).isEqualTo(monk.side());
+            });
+    assertThat(scene.deflections).hasSize(1);
+  }
+
+  @Test
+  @DisplayName(
+      "a Goblin Barrel turned by a Deflect nearer the enemy king tower than either enemy princess"
+          + " tower is sent, with no target, at the king tower, where its Goblins land for the"
+          + " Monk's side")
+  void barrelIsSentAtTheNearestKingTower() {
+    barrelIsSentAtTheKingTower(Standard1v1Battle.PRINCESS_TOWERS);
+  }
+
+  @Test
+  @DisplayName(
+      "a Goblin Barrel turned by a Deflect nearer the enemy Royal Chef's king tower than either of"
+          + " his towers is sent, with no target, at that king tower")
+  void barrelIsSentAtTheNearestChefKingTower() {
+    barrelIsSentAtTheKingTower("King_ChefTowers");
   }
 }

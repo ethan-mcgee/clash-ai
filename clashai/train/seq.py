@@ -51,10 +51,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from .. import paths
 from ..model import memory as mem
+from ..model.grouped import join_encodings
 from ..model.net import Config, PolicyNet
 from ..model.policy import load_net
 from ..model.spec import Spec, unpack_masks
@@ -448,25 +448,11 @@ def run(net: PolicyNet, b: dict, lanes: int, state=None, *, zero_state: bool = F
                     enc = {**enc, "trunk": x.detach() + (x - x.detach()) * up[:, None, None]}
             parts.append((rows, enc))
             rows_all.append(rows)
-        fixed = parts[0][1]["fixed"]
-        width = max(p["trunk"].shape[1] for _, p in parts)
         inverse = b.get("inverse")  # given for a packed chunk, whose groups have spare places
         if inverse is None:
             inverse = torch.empty(n, dtype=torch.long, device=actions.device)
             inverse[torch.cat(rows_all)] = torch.arange(n, device=actions.device)
-
-        def gather(key, value=0):
-            xs = []
-            for _, p in parts:
-                x = p[key]
-                pad = width - fixed - x.shape[1] if key != "trunk" else width - x.shape[1]
-                if pad:
-                    x = F.pad(x, (0, 0, 0, pad) if x.dim() == 3 else (0, pad), value=value)
-                xs.append(x)
-            return torch.cat(xs)[inverse]
-
-        enc = {"trunk": gather("trunk"), "fixed": fixed, "valid": gather("valid", False),
-               "entity_tile": gather("entity_tile")}
+        enc = join_encodings([p for _, p in parts], inverse)
         prev = b["prev_action"].long()
         prev = torch.where(flip, spec.mirror_actions(prev), prev)
         if hide_prev:

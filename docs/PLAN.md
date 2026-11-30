@@ -145,6 +145,35 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
   - C (required): the candidate beats the baseline in the Piggies EQ mirror, 95% interval above 50%.
   - D (required): behaviour (`clashai/eval/behaviour.py`). The candidate's median game is inside the 10th–90th percentile of 2,405 human Piggies EQ games for plays per minute, abilities per minute, share of decisions at full elixir and time of the first play. Each card is played at between half and twice its human share.
   - Report and numbers under `<data>/runs/exit`.
+- Changes since the first build (branch `ppo/compile`):
+  - The networks run on rows grouped by unit count, with the trunk compiled (`--compile`). What survives an iteration is frozen out of Python's garbage collection.
+  - 1,024 battles at once. Half of all games are self-play across decks: the learner plays Piggies EQ in 30% of them, and otherwise a deck drawn by replay frequency.
+  - The league's decks are piloted by `--reference` (default: `--init`), which the KL penalty also anchors to. The penalty's weight adapts to keep the drift near `--kl-target`; `--kl-coef 0 --kl-target 0` turns it off.
+  - Early stopping after `--patience` in-run scorecards (every 40 iterations, 520 games against the reference's decks) without a gain of `--min-gain` over the best.
+  - About 69 s an iteration once the snapshot pool is full: about 38 s of games and 31 s of update.
+  - `scripts/ppo-run.ps1` starts a run hidden, resumes it after a crash, and can wait for the previous run. `scripts/ppo_summary.py` summarises a run in one line.
+  - crforge updated to upstream `1f4243c` (`docs/CRFORGE.md`). Its faster adapters don't touch our path, since our models read the engine's own observation. Its rule fixes change none of the 8,400 exit-test games of ppo5 against ppo4: every game plays out the same.
+- Runs (2026-11-28 to 2026-11-30; shared settings: 128 decisions a battle, 1 epoch, minibatch 1,024, critic learning rate 3e-5, γ 0.998, λ 0.95, clip 0.2, entropy 0.001, shaping 0.5, critic warm-up 30 iterations, hard share 0.5, patience 8, minimum gain 0.01):
+
+  | Run | Starts from, and piloted by | Learning rate | KL target | Length | In-run scorecard: start → best |
+  |---|---|---:|---:|---|---|
+  | ppo3 | generalist-v3 | 3e-6 | 0.01 | 13.6 h, 639 iterations, early stop | 0.481 → 0.819 (iteration 400) |
+  | ppo4 | ppo3's best | 3e-6 | off | 19.9 h, 920 iterations, stopped by hand | 0.496 → 0.852 (iteration 720) |
+  | ppo5 | ppo3's best | 1e-5 | 0.02 | 10.3 h, 497 iterations, stopped by hand | 0.496 → 0.756 (iteration 280) |
+
+- Exit tests (held-out pilot: the first generalist):
+
+  | Candidate against baseline | A | B | C | D | Result |
+  |---|---|---|---|---|---|
+  | ppo3 against generalist-v3 | +28.5 points (+26.0 to +31.0) | +36.2 | 85.5% | pass | **pass** |
+  | ppo4 against ppo3 | +10.4 points (+8.6 to +12.2) | +28.1 | 81.5% | fail: 2.22 Archer Queen abilities a minute (humans 0.64–1.69) | fail |
+  | ppo5 against ppo3 | +8.6 points (+6.8 to +10.5) | +18.1 | 80.2% | pass | **pass** |
+  | ppo5 against ppo4 | −1.8 points (−3.2 to −0.3) | −10.0 | 44.0% | pass (ppo4's own fails) | fail |
+
+  - Scores on the same 2,000 held-out games: generalist-v3 56.1%, ppo3 84.6%, ppo5 93.2%, ppo4 95.0%.
+  - With the KL penalty off, ppo4 got stronger, but more than half of its in-run gain was learning ppo3's habits (+28 points with ppo3 as the pilot, +10 with the held-out one), and it drifted to using the Archer Queen's ability almost twice as often as humans.
+  - ppo5 kept most of that gain (8.6 of 10.4 points) with every behaviour measure inside the human range: 1.30 abilities a minute all run, checked on 200 held-out games at iterations 80, 240 and 400. It used up its room at the 0.02 target by about iteration 280: after that the controller raised the KL weight from 0.045 to 0.101, and the in-run scorecard stayed between 0.72 and 0.76.
+  - ppo5's best is the current M3 model. Next: each run starts from the last model that passed and re-anchors to it, so it gets its own 0.02 of room, with lower patience (4) since ppo5 stopped improving about 5 hours before early stopping would have ended it.
 
 **M3b. generalist-v3: a recurrent model** (the choices and why: `docs/MODEL-IDEAS.md`)
 - Built in five stacked PRs:

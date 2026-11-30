@@ -182,3 +182,37 @@ def test_ppo_with_a_recurrent_learner_reference_and_critic_plays_and_trains(tmp_
     assert sorted(f.name for f in (tmp_path / "ppo" / "trial" / "pool").iterdir())[0] == "iter_00002.pt"
     ppo.main([*common, "--iters", "25", "--resume"])
     assert len(open(tmp_path / "ppo" / "trial" / "metrics.jsonl").readlines()) == 25
+
+
+@needs_rows
+def test_self_play_across_decks_plays_other_decks_against_snapshots(tmp_path, monkeypatch):
+    """Every game self-play: the learner plays Piggies EQ in some and other replay decks in
+    others, against its own snapshots; none reaches the league's counts; a resumed run's clock
+    carries on from where it stopped."""
+    import json
+
+    from clashai.model.spec import Spec
+    from clashai.train import ppo
+
+    metadata = json.loads((ROWS / "metadata.json").read_text())
+    net = _net(Spec.from_metadata(metadata))
+    init = tmp_path / "init.pt"
+    torch.save({"model": net.state_dict(), "description": net.describe(), "step": 0,
+                "metadata": metadata}, init)
+    monkeypatch.setattr(paths, "runs_dir", lambda: tmp_path)
+    common = ["--name", "selfplay", "--init", str(init), "--device", "cpu", "--envs", "8",
+              "--steps", "64", "--minibatch", "128", "--critic-warmup", "1", "--eval-seeds", "0",
+              "--snapshot-every", "2", "--mirror-share", "0", "--self-play-share", "1",
+              "--self-play-focus", "0.5", "--threads", "2", "--lr", "1e-9"]
+    ppo.main([*common, "--iters", "20"])
+    log = tmp_path / "ppo" / "selfplay" / "metrics.jsonl"
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert sum(r["games"] + r["mirror_games"] for r in rows) == 0
+    played = sum(r["self_play_games"] for r in rows)
+    piggies = sum(r["self_play_piggies_games"] for r in rows)
+    assert played >= 4 and 0 < piggies < played, (played, piggies)
+    last = torch.load(tmp_path / "ppo" / "selfplay" / "last.pt", weights_only=False)
+    assert sum(last["league"]["games"]) == 0
+    ppo.main([*common, "--iters", "21", "--resume"])
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(rows) == 21 and rows[-1]["minutes"] >= rows[-2]["minutes"]
