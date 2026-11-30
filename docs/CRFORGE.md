@@ -5,8 +5,8 @@
 | | |
 |---|---|
 | Upstream | `https://github.com/voonhous/crforge.git` |
-| Vendored commit | `c56c196` (2026-11-22), squashed into one commit |
-| Vendored on | 2026-11-24 |
+| Vendored commit | `1f4243c` (2026-11-28), each pull squashed into one commit |
+| Vendored on | 2026-11-24; updated 2026-11-30 (faster `attack_cooldown`, `enemy_hit_points` and v4 adapters; fixes to Fisherman, Goblin Barrel deflects, taunts, hero rerolls and Mega Knight nets; same data version) |
 | Line endings | left exactly as upstream (`.gitattributes`: `third_party/crforge/** -text`), so upstream pulls merge cleanly |
 
 Build outputs (`build/`, `.gradle/`, the installed engine at `env/build/install/env`) and the game tables on D: are ignored by crforge's own `.gitignore` and never committed.
