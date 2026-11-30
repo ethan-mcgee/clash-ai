@@ -38,6 +38,33 @@ def test_the_kl_weight_rises_above_the_target_falls_below_it_and_holds_between()
     assert adapt_kl(9.0, 1.0, 0.01) == 10.0 and adapt_kl(0.001, 0.0, 0.01) == 0.001
 
 
+def test_a_pilot_reads_its_weight_after_the_last_colon_and_keeps_a_drive_letter():
+    from clashai.train.ppo import parse_pilot, pilot_name
+
+    assert parse_pilot(r"D:\runs\ppo\ppo5\best.pt:0.5") == (r"D:\runs\ppo\ppo5\best.pt", 0.5)
+    assert parse_pilot(r"D:\runs\ppo\ppo5\best.pt") == (r"D:\runs\ppo\ppo5\best.pt", 1.0)
+    assert parse_pilot("runs/ppo3/best.pt:2") == ("runs/ppo3/best.pt", 2.0)
+    assert parse_pilot("best.pt") == ("best.pt", 1.0)
+    with pytest.raises(ValueError):
+        parse_pilot("runs/ppo3/best.pt:0")
+    assert pilot_name(r"D:\runs\ppo\ppo5\best.pt", set()) == "ppo5"
+    assert pilot_name(r"E:\copy\ppo5\best.pt", {"ppo5"}) == "ppo5-2"
+
+
+def test_self_play_draws_most_the_snapshots_the_learner_loses_to_and_never_none():
+    from clashai.train.ppo import draw_without_replacement, pfsp_weight
+
+    losing, level, winning = pfsp_weight(1, 10), pfsp_weight(5, 10), pfsp_weight(10, 10)
+    assert losing > level > winning == pytest.approx(0.05)
+    assert pfsp_weight(0, 0) == pfsp_weight(5, 10)  # no games yet: as if level
+    rng = np.random.default_rng(0)
+    w = np.array([pfsp_weight(10, 10)] * 3 + [pfsp_weight(0, 10)])
+    picks = [set(draw_without_replacement(rng, w, 2).tolist()) for _ in range(400)]
+    assert all(len(p) == 2 for p in picks)  # without replacement
+    assert sum(3 in p for p in picks) > 300  # the one it loses to is nearly always among them
+    assert set(draw_without_replacement(rng, w[:1], 5).tolist()) == {0}  # fewer than asked: all
+
+
 def test_game_outcomes_reach_back_to_each_games_rows_and_leave_unfinished_games_unknown():
     from clashai.train.ppo import game_outcomes
 

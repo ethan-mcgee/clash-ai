@@ -174,6 +174,26 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
   - With the KL penalty off, ppo4 got stronger, but more than half of its in-run gain was learning ppo3's habits (+28 points with ppo3 as the pilot, +10 with the held-out one), and it drifted to using the Archer Queen's ability almost twice as often as humans.
   - ppo5 kept most of that gain (8.6 of 10.4 points) with every behaviour measure inside the human range: 1.30 abilities a minute all run, checked on 200 held-out games at iterations 80, 240 and 400. It used up its room at the 0.02 target by about iteration 280: after that the controller raised the KL weight from 0.045 to 0.101, and the in-run scorecard stayed between 0.72 and 0.76.
   - ppo5's best is the current M3 model. Next: each run starts from the last model that passed and re-anchors to it, so it gets its own 0.02 of room, with lower patience (4) since ppo5 stopped improving about 5 hours before early stopping would have ended it.
+- **ppo6** (set up 2026-11-30; one run with four changes, so it can't say which one helped):
+  - **Re-anchored to ppo5's best:** `--init` and the KL anchor, with a fresh 0.02 of room; learning rate 1e-5 kept; patience 5, `--hours 24`.
+  - **Three practices from FirstLight_CR** (its `docs/training_history.md` and `native_runner/training/v4/`, Apache-2.0; ideas only, no code copied):
+
+    | Change | FirstLight_CR | Ours until ppo5 | Why |
+    |---|---|---|---|
+    | Longer horizon: γ 0.9997, λ 0.98, critic warm-up 60 | γ 0.9997, λ 0.98 | γ 0.998, λ 0.95 | With γ 0.998 the result counts 0.16 at the first decision of a mean game (228 s); with 0.9997, 0.76. PPO mostly sharpened the ends of games |
+    | Opponent mix: `--pilots ppo5:0.5 ppo3:0.25 generalist-v3:0.25`, a league per pilot | Fixed opponents of different styles, hard decks per opponent | One frozen pilot | Their run against one frozen opponent reached 80% by exploiting it (296 of 306 wins against a pilot that barely played). ppo4 and ppo5 gained 2–3 times more against ppo3 than against the held-out pilot |
+    | Snapshot history: `--snapshot-history pfsp` | Self-play opponents from the whole history, weighted `0.05 + 0.7p(1−p) + 0.3(1−p)²` | The last 5, drawn evenly | The learner keeps beating its older selves |
+
+  - **Watched in training:** the learner's Piggies EQ plays and abilities a minute, and each pilot's own plays a minute, since a pilot that stops playing makes wins cheap. The in-run scorecard plays every reference deck against all three pilots (1,560 games), weighted as the league draws them.
+  - **Check S** (reported) in the exit test: candidate minus baseline on the held-out decks piloted by ppo4's best (`--strong-pilot`), which no ppo5 or ppo6 game trains against. The held-out pilot is near its ceiling (ppo5 93.2%). ppo4 descends from ppo3, as ppo5 and ppo6 do.
+  - **Decision rule, fixed before the run** (ppo6's best against ppo5's best, `--strong-pilot ppo4`):
+
+    | Result | Meaning |
+    |---|---|
+    | A, C and D pass | ppo6's best is the new M3 model |
+    | D fails | Rejected, whatever its strength |
+    | A fails, D passes, S clearly above 0 | Not a pass under today's rule; discuss making S the required check |
+    | A and S both flat or negative | No gain. The next run is the control: the re-anchor alone, then one change at a time |
 
 **M3b. generalist-v3: a recurrent model** (the choices and why: `docs/MODEL-IDEAS.md`)
 - Built in five stacked PRs:

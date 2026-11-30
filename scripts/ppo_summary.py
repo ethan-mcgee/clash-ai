@@ -4,8 +4,10 @@
 
 The run's iteration, hours and seconds an iteration; its league score (and weighted by replay
 frequency), self-play score, drift from the reference, update size, entropy, critic quality and
-plays per minute, each averaged over its last 20 policy iterations; and its in-run scorecards: the
-latest, the best and the latest's three weakest decks.
+plays per minute, each averaged over its last 20 policy iterations, and where the run logs them, its
+Piggies EQ plays and abilities a minute and its score against each league pilot (with how often the
+pilot itself plays); and its in-run scorecards: the latest (by pilot), the best and the latest's
+three weakest decks.
 """
 
 from __future__ import annotations
@@ -59,10 +61,22 @@ def summary(name: str) -> str:
                      f"entropy {avg('entropy')}")
     parts.append(f"critic ev {avg('explained_variance', '{:.2f}')}, "
                  f"plays/min {avg('plays_per_minute', '{:.1f}')}")
+    if any("piggies_abilities_per_minute" in r for r in recent):
+        parts.append(f"Piggies EQ: plays/min {avg('piggies_plays_per_minute', '{:.1f}')}, "
+                     f"abilities/min {avg('piggies_abilities_per_minute', '{:.2f}')}")
+    pilots = [r["by_pilot"] for r in recent if r.get("by_pilot")]
+    if pilots:
+        parts.append("by pilot: " + ", ".join(
+            f"{name} {fmt(mean([p[name]['score'] for p in pilots]))} "
+            f"(it plays {fmt(mean([p[name]['plays_per_minute'] for p in pilots]), '{:.1f}')}/min)"
+            for name in pilots[-1]))
     if evals:
         best, latest = max(evals, key=lambda e: e["score"]), evals[-1]
         worst = sorted(latest["by_deck"].items(), key=lambda kv: kv[1])[:3]
-        parts.append(f"scorecards: latest {latest['checkpoint']} {latest['score']:.3f}, best "
+        each = latest.get("by_pilot", {})
+        each = "" if len(each) < 2 else " (" + ", ".join(
+            f"vs {name} {x:.3f}" for name, x in each.items()) + ")"
+        parts.append(f"scorecards: latest {latest['checkpoint']} {latest['score']:.3f}{each}, best "
                      f"{best['checkpoint']} {best['score']:.3f} (weakest now: "
                      f"{', '.join(f'{d} {x:.0%}' for d, x in worst)})")
     return "; ".join(parts)

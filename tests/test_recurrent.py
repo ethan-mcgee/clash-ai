@@ -1,5 +1,7 @@
 """Memory in PPO: what the rollout carries per battle is what the update rebuilds per sequence."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -216,3 +218,67 @@ def test_self_play_across_decks_plays_other_decks_against_snapshots(tmp_path, mo
     ppo.main([*common, "--iters", "21", "--resume"])
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(rows) == 21 and rows[-1]["minutes"] >= rows[-2]["minutes"]
+
+
+@needs_rows
+@pytest.mark.engine
+def test_several_pilots_and_the_snapshot_history_play_score_and_resume(tmp_path, monkeypatch):
+    """Two league pilots (one of them the reference) and self-play drawing on the whole snapshot
+    history: each pilot plays games and keeps its own league, the scorecard plays both, the
+    learner's Piggies EQ behaviour is logged, every self-play result reaches its snapshot's record,
+    and the run resumes from its own last.pt and from one saved before several pilots."""
+    import json
+
+    from clashai.model.spec import Spec
+    from clashai.train import ppo
+
+    metadata = json.loads((ROWS / "metadata.json").read_text())
+    spec = Spec.from_metadata(metadata)
+    paths_ = {}
+    for name, seed in (("start", 0), ("other", 1)):
+        net = _net(spec)
+        torch.manual_seed(seed)
+        for prm in net.parameters():
+            prm.data += 0.01 * torch.randn_like(prm)
+        (tmp_path / name).mkdir()
+        paths_[name] = tmp_path / name / "best.pt"
+        torch.save({"model": net.state_dict(), "description": net.describe(), "step": 0,
+                    "metadata": metadata}, paths_[name])
+    monkeypatch.setattr(paths, "runs_dir", lambda: tmp_path)
+    common = ["--name", "pilots", "--init", str(paths_["start"]), "--device", "cpu",
+              "--envs", "8", "--steps", "64", "--minibatch", "128", "--critic-warmup", "1",
+              "--snapshot-every", "2", "--eval-seeds", "1", "--eval-every", "100",
+              "--pilots", f"{paths_['start']}:0.5", f"{paths_['other']}:0.5",
+              "--snapshot-history", "pfsp", "--pool", "2", "--mirror-share", "0",
+              "--self-play-share", "0.5", "--threads", "2", "--lr", "1e-9"]
+    ppo.main([*common, "--iters", "24"])
+    run = tmp_path / "ppo" / "pilots"
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert len(rows) == 24
+    for r in rows:
+        assert set(r["by_pilot"]) == {"start", "other"}
+        assert r["piggies_plays_per_minute"] >= 0 and r["piggies_abilities_per_minute"] >= 0
+        assert all(np.isfinite(p["plays_per_minute"]) for p in r["by_pilot"].values())
+    for name in ("start", "other"):
+        assert sum(r["by_pilot"][name]["games"] for r in rows) > 0, name
+    assert sum(r["games"] for r in rows) == sum(
+        p["games"] for r in rows for p in r["by_pilot"].values())
+    start = json.loads((run / "evals.jsonl").read_text().splitlines()[0])
+    assert set(start["by_pilot"]) == {"start", "other"} and start["games"] == 13 * 2 * 2
+
+    last = torch.load(run / "last.pt", weights_only=False)
+    leagues = {Path(p).parent.name: s for p, s in last["leagues"]}
+    assert set(leagues) == {"start", "other"}
+    assert sum(sum(s["games"]) for s in leagues.values()) == sum(r["games"] for r in rows)
+    self_played = sum(r["self_play_games"] + r["mirror_games"] for r in rows)
+    assert sum(rec[1] for rec in last["snapshot_record"].values()) == self_played
+
+    ppo.main([*common, "--iters", "25", "--resume"])
+    again = torch.load(run / "last.pt", weights_only=False)
+    for p, s in again["leagues"]:
+        assert sum(s["games"]) >= sum(leagues[Path(p).parent.name]["games"])
+    # A last.pt from before several pilots: one league, no snapshot record.
+    old = {k: v for k, v in again.items() if k not in ("leagues", "snapshot_record")}
+    torch.save(old, run / "last.pt")
+    ppo.main([*common, "--iters", "26", "--resume"])
+    assert len((run / "metrics.jsonl").read_text().splitlines()) == 26
