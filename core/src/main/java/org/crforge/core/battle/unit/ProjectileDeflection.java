@@ -48,14 +48,20 @@ import org.crforge.core.pathfinding.target.ReferenceValidator;
             + " root owner turned at its start and finished, a spell-like one too (the evolved"
             + " Cannon's bomb met at its arrival after its area effect left), a rider's shot sent"
             + " at its carrier, a volley turned as one or each projectile on its own, a hook ended"
-            + " where it is,"
+            + " where it is, on its way or pulling what it hooked, a Goblin Barrel turned again"
+            + " sent back at the parent that turned it, or turned at its start and finished once"
+            + " that parent has left,"
             + " and a turn past MAX_DEFLECTION_TIMES ending the flight; held by the reference"
             + " battles of the deflect corpora: arrows-deflect-v1, barbloghero-deflect-v1,"
-            + " body-deflect-v1, bomber-evolved-deflect-v1, cannon-bomb-late-deflect-v1,"
+            + " barrel-king-deflect-v1, body-deflect-v1, bomber-evolved-deflect-v1,"
+            + " cannon-bomb-late-deflect-v1,"
             + " deflect-enchant-copy-v1,"
             + " deflect-end-poison-v1, deflect-no-root-v1, deflect-rider-shot-v1,"
             + " deflect-source-left-v1, firecracker-deflect-v1, fisherman-deflect-v1,"
-            + " goblin-barrel-deflect-v1, hunter-deflect-v1, hunter-ev1-net-deflect-v1,"
+            + " fisherman-hooked-deflect-v1,"
+            + " goblin-barrel-deflect-v1, goblin-barrel-redeflect-v1,"
+            + " goblin-barrel-rootless-redeflect-v1, hunter-deflect-v1,"
+            + " hunter-ev1-net-deflect-v1,"
             + " king-shot-deflect-captured-v1, log-deflect-v1, magic-archer-deflect-v1,"
             + " monk-deflect-buff-v1, the pingpong-deflect corpora, princess-deflect-v1,"
             + " princess-volley-redeflect-v1, royal-giant-deflect-v1, the"
@@ -63,9 +69,8 @@ import org.crforge.core.pathfinding.target.ReferenceValidator;
             + " tower-shot-deflect-v1 and wizard-hero-air-shot-deflect-v1. Refused: the"
             + " projectiles refuseDeflection names, a pingpong projectile met at its aim on its"
             + " arrival, a projectile measured at its target's point without a chain's circle or"
-            + " of a volley's group, an area effect that follows nothing, a Goblin Barrel sent at"
-            + " a king tower, and a projectile an area effect launched that was not dropped onto"
-            + " it.")
+            + " of a volley's group, an area effect that follows nothing, and a projectile an area"
+            + " effect launched that was not dropped onto it.")
 @RequiredArgsConstructor(access = AccessLevel.PACKAGE)
 public final class ProjectileDeflection {
 
@@ -366,15 +371,12 @@ public final class ProjectileDeflection {
 
   /**
    * Refuses a projectile whose deflection is not modelled, once an area effect would deflect it:
-   * one with a deflection behaviour, a box body; one with a deflect radius that spawns a character
-   * at its impact, as the Goblin Barrel, deflected before, whose turn-around back at the parent
-   * that turned it no recording holds; one that hops or homes for a time; a hook already pulling
-   * what it hooked, which a deflection would let go, as no recording holds; one that flies to a
-   * point and does not stop at collisions with a least distance, a box body or a deflect radius,
-   * which no recording holds; one whose impact spawns a chain of projectiles two links or more
-   * long, as the evolved Bomber's bouncing bomb; one that belongs to a chain and is not spell-like.
-   * A spell such as the Fireball, whose deflection behaviour sends it at the enemy nearest the area
-   * effect without a target, is among them.
+   * one with a deflection behaviour, a box body; one that hops or homes for a time; one that flies
+   * to a point and does not stop at collisions with a least distance, a box body or a deflect
+   * radius, which no recording holds; one whose impact spawns a chain of projectiles two links or
+   * more long, as the evolved Bomber's bouncing bomb; one that belongs to a chain and is not
+   * spell-like. A spell such as the Fireball, whose deflection behaviour sends it at the enemy
+   * nearest the area effect without a target, is among them.
    *
    * <p>A projectile that flies to a point and stops at collisions is modelled, as the Hunter's
    * pellets are: its relaunch aims at its root owner's position itself, not stretched to its range,
@@ -390,9 +392,9 @@ public final class ProjectileDeflection {
    * target, and a row that homes for a time homes on the root owner again (see {@link
    * ProjectileEntity#deflect}); turned, it hits what its body passes on its way back.
    *
-   * <p>So is a hook on its way to its target, as the Fisherman's: a deflection does not turn it but
-   * ends its flight where it is (see {@link ProjectileEntity#deflect}), so the time it homes for is
-   * never read again.
+   * <p>So is a hook, as the Fisherman's, on its way to its target or already pulling what it
+   * hooked: a deflection does not turn it but ends its flight where it is (see {@link
+   * ProjectileEntity#deflect}), so the time it homes for is never read again.
    *
    * <p>A deflect radius is no bar otherwise: it widens the deflection pass's reach (see {@link
    * #deflectPass}) and nothing the deflection itself reads, as the Princess's arrows have. Nor is a
@@ -402,6 +404,18 @@ public final class ProjectileDeflection {
    * the king tower that casts it is its root and it has no target, so it is sent at the enemy crown
    * tower nearest the area effect (see {@link #deflect}), and its impact there makes its children
    * for the deflector's side (see {@link CharacterSpawns#impactSpawn}).
+   *
+   * <p>Nor on its deflections after the first, while the parent that turned it before is still in
+   * the battle: that parent, a character and not a king tower, is its root, and it has a target or
+   * none, so it is sent back at that parent as from any root (see {@link #deflect}), for the side
+   * of the parent turning it now, and lands on it, its children made for that side. A third turn,
+   * past the most a projectile takes (MAX_DEFLECTION_TIMES), ends its flight, so it lands nowhere
+   * and makes no children.
+   *
+   * <p>Nor once that parent has left the battle: it has no root then, so it goes the way of any
+   * projectile without a root owner (see {@link #deflect}), turned at its start - where the parent
+   * turned it - for the side of the parent turning it now, and finished, so it lands nowhere and
+   * makes no children.
    *
    * <p>A deflection behaviour that only ignores the height is no bar, as the Royal Giant's shot
    * has: it changes the deflection pass's measure (see {@link #deflectPass}) and nothing the
@@ -457,15 +471,10 @@ public final class ProjectileDeflection {
     // Ignoring the height changes only the deflection pass's measure: nothing after it reads it.
     int behaviour = data.deflectBehaviour() & ~ProjectileData.IGNORE_HEIGHT;
     if ((behaviour != 0 && !spellLike && !rolling)
-        || (data.deflectRadius() != 0
-            && !spellLike
-            && data.spawnCharacter() != null
-            && projectile.getDeflections() >= 1)
         || (data.projectileRadiusY() != 0 && !rolling)
         || data.chainedHitRadius() >= 1
         || (data.homingLike() && !pingpong && !rolling && !data.checkCollisions() && !piercing)
         || (data.homingTimeMs() >= 1 && !piercing && !hooking)
-        || (hooking && projectile.isHooked())
         || (data.spawnProjectile() != null && data.spawnAxisY())
         || (projectile.getChain() != null && !spellLike)) {
       throw new UnsupportedOperationException(
@@ -532,9 +541,10 @@ public final class ProjectileDeflection {
    * <p>A projectile whose root is a king tower and that has no target, not spell-like, goes the
    * spell-like way all the same: sent at the enemy crown tower nearest the area effect, with no
    * target, or back at the king when there is none. The king tower casts the Goblin Barrel, which
-   * has no target, so a deflection sends the barrel at a crown tower of its caster's side, where
-   * its children land for the deflector's side; no gate applies to it, the gate being the spells'
-   * own.
+   * has no target, so a deflection sends the barrel at a crown tower of its caster's side, a king
+   * tower as a princess tower, the Royal Chef's too, where its children land for the deflector's
+   * side; no gate applies to it, the gate being the spells' own. So a barrel turned nearer its
+   * caster's king tower than any of his princess towers standing is sent at the king tower.
    *
    * <p>A projectile of a volley's group turned around as one, as the Princess's arrows are (see
    * {@link ProjectileGroup}), is deflected only when it is the first of the group still in the
@@ -565,7 +575,11 @@ public final class ProjectileDeflection {
    * parent takes its damage as above (it has none), and its flight ends where it is, still its
    * owner's, for his side and aimed at its target, its deflections uncounted. It leaves at the next
    * cleanup without hooking anything; its action on reaching its target is scheduled, as a release
-   * schedules it. The observers hear of it as sent at nothing.
+   * schedules it. The observers hear of it as sent at nothing. A hook already pulling a troop it
+   * hooked ends the same way, and its end lets go of neither the troop nor its owner: the troop,
+   * finding nothing to follow on the next step, stands where the hook left it, and the owner, who
+   * waited for the pull, goes on once the hook no longer holds him. A hook standing at a building
+   * while it drags its owner is never asked by a Deflect: its step moves only the owner.
    *
    * <p>A projectile without a root owner, its shooter gone - the Witch's or the Little Prince's
    * shot, a princess tower's arrow after the tower fell - is not sent back: no gate and no search.
@@ -576,13 +590,14 @@ public final class ProjectileDeflection {
    * rage where it would have landed. A spell-like projectile goes the same way: the evolved
    * Cannon's bomb lands on the step after its area effect leaves, and a Deflect that reaches it
    * only then, at its arrival, finds it without a root owner; it is turned where it was dropped and
-   * lands on nothing, no buff and no pushback.
+   * lands on nothing, no buff and no pushback. So does a Goblin Barrel, the evolved one or its
+   * decoy, turned again after the parent that turned it first has left: turned where that parent
+   * turned it and finished, it makes no children.
    *
    * <p>Refused rather than guessed: the projectiles {@link #refuseDeflection} names, an area effect
-   * that follows nothing, a Goblin Barrel the search would send at a king tower, which no recording
-   * holds; a projectile an area effect launched that was not dropped onto it. A deflection past the
-   * most a projectile takes (MAX_DEFLECTION_TIMES) turns it around all the same and then ends its
-   * flight.
+   * that follows nothing, a projectile an area effect launched that was not dropped onto it. A
+   * deflection past the most a projectile takes (MAX_DEFLECTION_TIMES) turns it around all the same
+   * and then ends its flight.
    *
    * @return true when the projectile was deflected
    */
@@ -649,25 +664,10 @@ public final class ProjectileDeflection {
             && projectile.getAreaTarget() == null)
         || kingSearch) {
       // A king tower is searched as a princess tower is: the nearest of them takes a spell-like
-      // projectile, the Royal Chef's king tower too. A row with its own deflection action is not
-      // sent anywhere: the point is never read.
+      // projectile, the Goblin Barrel and the king tower's shot alike, the Royal Chef's king tower
+      // too. The search keeps only the tower's position. A row with its own deflection action is
+      // not sent anywhere: the point is never read.
       tower = nearestEnemyCrownTower(deflector, projectile);
-      // The Goblin Barrel sent at a king tower, which no recording holds: refused. A king tower's
-      // shot, which homes, is sent at a king tower found as at a princess tower: the search keeps
-      // only the tower's position.
-      if (kingSearch && !projectile.getData().homing() && tower != null && tower.getData().king()) {
-        throw new UnsupportedOperationException(
-            deflector.name()
-                + " sends "
-                + projectile.name()
-                + " ("
-                + projectile.getData().name()
-                + "), cast from the king tower "
-                + source.name()
-                + ", at the king tower "
-                + tower.name()
-                + ", which is not modelled");
-      }
     }
     // The parent takes the projectile's own damage, through its damage reduction, unless the
     // projectile has hit it already: a pingpong projectile on its way back after hitting it.

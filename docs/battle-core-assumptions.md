@@ -136,7 +136,7 @@ These are supplied answers, recorded on the classes that carry them and listed h
 
   - a taunt with any column but its valid duration and buff, or longer than one step
   - a taunted rider or carrier
-  - a taunt that starts on a pathfinding unit, or steps on one routing across visible (a step on an underground unit, as a Mighty Miner switching lanes, lets it go at once)
+  - a taunt that starts on a unit tunnelling to its placement or routing across visible, or steps on one routing across visible. A taunt that starts on a unit routing across underground arms as on any unit; that happens only when the hero Knight's hit reaches a Mighty Miner still casting on the step its lane switch fires, as the taunt runs later in that step. A step on an underground unit, as a Mighty Miner switching lanes, lets it go at once
   - an object to force onto that is not in the battle
   - a following area effect placed by no action, or one that chains another or pulls
   - one hit per target without a hit action
@@ -544,7 +544,7 @@ These are supplied answers, recorded on the classes that carry them and listed h
 
   The damage entry refuses an entity whose tag word holds NO_DAMAGE.
 
-  An enemy's Deflect may turn the reroll's barrel back. The barbarian then goes over to the other side: on the first step its run finds the barrel's count of deflections changed, it takes the side of the other side's summoner (its king), that summoner's cast and no play, so no champion slot follows it, and it rolls back with the barrel. A count that went up by two in one step turns it over once. As a barrel turned an odd number of times ends, the reroll's deflected action runs on the barbarian after its end action, its cause the summoner facing it: the hero Barbarian Barrel's turns it into the naked barbarian, for the side it is on now, which deploys there and faces that side's forward. A turn over to a side whose champion slot follows the barbarian's ability is refused.
+  An enemy's Deflect may turn the reroll's barrel back. The barbarian then goes over to the other side: on the first step its run finds the barrel's count of deflections changed, it takes the side of the other side's summoner (its king), that summoner's cast and no play, so no champion slot follows it, and it rolls back with the barrel. A count that went up by two in one step turns it over once. As a barrel turned an odd number of times ends, the reroll's deflected action runs on the barbarian after its end action, its cause the summoner facing it: the hero Barbarian Barrel's turns it into the naked barbarian, for the side it is on now, which deploys there and faces that side's forward. A summoner carries no play, so a slot of the new side that holds the barbarian's champion from the deck but follows no play yet follows the turned barbarian, as it would any copy no play made, while a slot that follows a play does not. A Deflect of each side turns the barrel back to the barbarian's first side: that turn takes it over again, so its own slot, which follows the play that made it, lets it go. A third turn is past the most a projectile takes (MAX_DEFLECTION_TIMES): it ends the barrel on that step, before the run sees the count again, so the barbarian stays where it is and the odd count gives it the deflected row on its own side.
 
   Refused:
 
@@ -597,6 +597,13 @@ These are supplied answers, recorded on the classes that carry them and listed h
   - whether it is a challenge mode, matchmaking
 
   Its replays write game mode type 16, level cap 0, tps 2 and the event's trail and id, and `seb` true. The game reads tps only to ask whether it is 0, and `seb` only to write the header out again.
+
+- A battle of the game mode Showdown_Friendly, the classic 1v1 battle of an event, is played as a Ladder match under its event (client 16.635.13). Its game mode row differs from the Ladder row in the card level adjustment (Friendly) and in columns the battle reads nothing of, which the replay mapping checks the tables still say:
+
+  - the icon, the three text ids and whether trophies are shown, presentation
+  - whether it is a challenge mode, matchmaking
+
+  Its replays write game mode type 16, level cap 0, tps 0 and the event's trail and id. With a tps of 0 the game leaves the players' scores as they are when the battle ends, where any other value changes them by the result; it also reads tps to draw the end of the battle. No rule of the battle reads a score: the mode's recorded battles play the same step for step at tps 0, 1 and 2. Each mode stays pinned to the tps its own replays write.
 
   Under the Friendly card level adjustment the game sets every level itself, whatever levels the replay writes. Each side's king and towers, princesses or a tower card alike, stand at the SummonerLevel of the exp level the global TOURNAMENT_MAX_EXP_LEVEL names, and each deck card at its rarity's TournamentLevelIndex (plus its RelativeLevel, plus 1). In the recordings, changing the replay's king levels, tower selection levels or deck card levels leaves the battle unchanged, and the same battle under the Ladder row puts the kings back at their own levels. A card level minimum other than 0 stays unsupported, as does a challenge without an event or under another card level adjustment.
 
@@ -950,20 +957,19 @@ These are supplied answers, recorded on the classes that carry them and listed h
   A projectile with no deflection, NoDeflect, passes untouched. These are refused:
 
   - one with a deflection behaviour of its own
-  - a second deflection of a Goblin Barrel
   - a body, a hop, a flight to a point without a stop at collisions on a row with a least distance, a box or a deflection radius
   - a timed homing on any other row but a hook's
   - a sweep
-  - a hook already pulling what it hooked
   - an impact spawning projectiles along the length (the Fire Wall's)
   - a chain other than a wave of Arrows
-  - a Goblin Barrel the search would send at a king tower
   - one without a root owner that is spell-like (a bomb whose area effect has left) or has an action on reaching its target
   - a deflection past MAX_DEFLECTION_TIMES
 
   A projectile without a root owner, its shooter gone (a Witch's or a Little Prince's shot, a fallen princess tower's arrow), is not sent back. The parent takes its damage, it is turned at its start with no target for the parent's side, and its flight ends there. So it leaves at the next cleanup without an impact on its target.
 
   A hook on its way to its target, the Fisherman's, is not turned either. The parent takes its damage (it has none) and the hook's flight ends where it is, still its owner's, for his side and aimed at its target, uncounted as a deflection. So it leaves at the next cleanup without hooking anything, and its action on reaching its target, if it had one, is scheduled.
+
+  A hook already pulling a troop it hooked ends the same way and leaves at that step's cleanup (fisherman-hooked-deflect-v1). Its end lets go of neither the troop nor the Fisherman. On the next step the troop, with nothing to follow, stands where the hook left it, and the Fisherman, no longer held by his hook, goes on. A hook standing at a building while it drags the Fisherman is never measured against a Deflect: its step only moves the Fisherman, and the drag goes on.
 
   The evolved Bomber's bouncing bomb is a chain. Each impact spawns the next bounce, one link shorter, and every launch, a deflection's relaunch included, counts the links from the row's spawn chain again.
 
@@ -972,7 +978,7 @@ These are supplied answers, recorded on the classes that carry them and listed h
 
   A spell-like projectile, whose only deflection behaviour is UseSpellsTowerDamageMul (a Fireball, a Rocket, a Snowball), cast with no target, is sent at a point with no target, for the deflector's side: the position of the crown tower of the caster's side nearest the area effect, a princess tower or the king tower alike (the Royal Chef's king tower too), among those the projectile has not hit and the shared validator lets it reach, the first in the live list on a tie. With none it goes back at its root owner. So a spell turned nearer the caster's king tower than any princess tower of his still standing lands on the king tower.
 
-  A cast Goblin Barrel (the evolved one and its decoy too) has its king tower as its root and neither a target nor a deflection behaviour. It is sent as a cast spell is, with no target, at the crown tower of the caster's side nearest the area effect, for the deflector's side, so its impact there makes its Goblins for that side.
+  A cast Goblin Barrel (the evolved one and its decoy too) has its king tower as its root and neither a target nor a deflection behaviour. It is sent as a cast spell is, with no target, at the crown tower of the caster's side nearest the area effect, a princess tower or the king tower alike (the Royal Chef's king tower too), for the deflector's side, so its impact there makes its Goblins for that side. So a barrel turned nearer the caster's king tower than any princess tower of his still standing lands its Goblins by the king tower (barrel-king-deflect-v1). Turned, its root is the Monk that turned it: an enemy Deflect that meets it again sends it back at that Monk, as from any root, for the second Monk's side, so it lands on that Monk and its Goblins are the second Monk's side's. A third turn, past MAX_DEFLECTION_TIMES, ends its flight: it lands nowhere and makes no Goblins (goblin-barrel-redeflect-v1). Once that Monk has left, the barrel has no root owner: an enemy Deflect that meets it then turns it at its start, where the first Monk turned it, for the second Monk's side, and ends its flight, so it lands nowhere and makes no Goblins (goblin-barrel-rootless-redeflect-v1).
 
   A king tower's own shot whose target has left in its flight has the king tower as its root and no target too. It is sent the same way, with no target, at the crown tower of the king's side nearest the area effect, the king tower itself when it is the nearest, for the deflector's side, and lands on nothing there (king-shot-deflect-captured-v1). With a target still set it goes back at the king, as above.
 
@@ -1042,6 +1048,12 @@ These are supplied answers, recorded on the classes that carry them and listed h
   - a child that is a building, paths to its point, starts an action or is not a clone
 
   Any other effect of an ability - a buff over a radius, a morph, a deploy time for the character it leaves, or a buff kept while it is pending - is refused as the ability is requested. So are a cast with no countdowns and a lane switch for a row that stays visible as it routes across.
+
+  Three more shapes of an ability row are refused, as no row of the tables has them and no reference holds what the game does with them (`BattleAbilityTest`, which also checks that no ability a unit of the tables names reaches them):
+
+  - an ability with none of the effects the gate counts and no dash, refused as it is requested; run on, the battle would never open its gate and the request would wait for good
+  - a cast time with no trigger delay, refused as the cast starts; run on, the battle would step the trigger delay past zero on the cast's first visit, so the effect would never fire
+  - a trigger delay longer than the cast time, refused as the cast starts; run on, the battle would end the cast before its effect fired, leave the ability pending again and cast it again, over and over
 
 - A friend collector, the Giant Buffer's, asks the battle's target locks for its nearest friends that its filter passes, as the object query answers them from the index. The priority is the squared distance flipped against the largest int.
 
@@ -1176,7 +1188,7 @@ These are supplied answers, recorded on the classes that carry them and listed h
 
   A unit whose row pushes or runs an action as its shield breaks, hiding, a buff at a share of its hit points, elixir, a spawner's launches, its second and third characters or its push is refused as it is created.
 
-  A buff scales the spawner's step as it does the speed. The flag that holds a spawner's timer, and the hit-points visit's dedupe expiry and shield tag, are not modelled. A spawned champion is handed over to its side's champion controllers, which do nothing with it, as no ability is modelled.
+  A buff scales the spawner's step as it does the speed. The flag that holds a spawner's timer, and the hit-points visit's dedupe expiry and shield tag, are not modelled. A spawned champion is handed over to its side's champion slots: the slot that follows its row follows the spawned unit's play; else an empty slot, the first before the second, takes its row; else a slot that allows another champion and follows the earlier of the two plays is given it; with none, no slot follows it. A slot that follows a spawned champion runs its ability as for a played one, by its player's command naming the unit: the hero Goblins' banner, which the last goblin's death leaves, and the hero Barbarian Barrel's barbarian, which its rolling barrel lets out, are used so.
 
   A row untargetable when spawned starts every unit of it with a spawned child's immunity, whatever makes it. The Phoenix's egg refuses every character that asks for it until its sixth state visit, while a spell's area or impact still reaches it.
 
@@ -1255,12 +1267,11 @@ These are supplied answers, recorded on the classes that carry them and listed h
 
   A unit a Clone reaches while pulled leaves 12 or 13 for the clone state 8 as it leaves them for any state, but with no standing test: it stays where the hook had it, on the river too, and its move apart starts from there. A troop set up so no longer follows the hook, which flies on toward its aim and, arriving, is let go and impacts, asking no state of anyone; the Fisherman in 14 goes on as the hook leaves. A Fisherman cloned in 13 has his targeting switched off by the setup's combat gate, so the hook's next step finds its owner lost and ends it where it stands, with no flight back and no impact.
 
-  A hook arriving at a target someone else holds a lock on, on channel 0 (a capture, the Boss Bandit's or a rerolling Barbarian's lock on itself), does not hook it either. It makes an ordinary arrival, at its aim, with its impact. The lock is asked again on each step and only the arrival's answer counts.
+  A hook arriving at a target someone else holds a lock on, on channel 0 (a capture, the Boss Bandit's or a rerolling Barbarian's lock on itself), does not hook it either. It makes an ordinary arrival, at its aim, with its impact. The lock is asked again on each step and only the arrival's answer counts: a hook arriving after a lock it met during its flight is gone (an evolved Goblin Cage that held the troop leaving the battle) hooks it as any other.
 
-  Refused:
+  A pulled troop someone else then holds (an evolved Goblin Cage claiming it on the step the hook takes it) is let go at once. On its next step the hook finds the lock: the troop no longer follows it, the hook is released and leaves the battle, and nothing asks a state of anyone. The troop's own state visit, later in that step and with nothing to follow, has it stand; the Fisherman stays in his waiting state until he starts an attack. The recorded reference battles `hook-locked-edges-v1/hook_after_lock_t1162` and `hook_after_lock_t1163` hold the first, `hooked_pulled_held_t1249` and `hooked_pulled_held_t1250` the second.
 
-  - a hook arriving after a lock it met during its flight is gone
-  - a pulled target someone else then holds (the hook lets it go at once)
+  A let-go on the step the hook arrives back (the claim on the step the hook takes a troop pulled for one step only) is the same let-go, and the arrival that follows is an ordinary one, as at a troop held when the hook reaches it: released again, which changes nothing, the hook lands at its aim and impacts. Where the hook lands shows in no battle: it leaves the battle at the end of that step and its impact is on its target. The troop stands and the Fisherman waits until he starts an attack. The recorded reference battles `hook-letgo-arrival-v1/hook_letgo_at_arrival_a1` and `hook_letgo_at_arrival_a2` hold it, a Mini P.E.K.K.A pulled from next to the Fisherman.
 
   A row with a MorphCharacter, which the hook's leaving would morph back into, is refused with its row.
 
@@ -1482,6 +1493,8 @@ These are supplied answers, recorded on the classes that carry them and listed h
   - A flying row there would only wait the whole, which no recording holds: it is refused.
 
   A knock started on a unit in a jump, or dashing under a row with a jump height (a jumping Mega Knight), puts it down first, as a hook or a capture's completed drag does. It is put on the ground, asked to stand, which ends the jump or dash, and its route emptied. The knock then lifts it as any other.
+
+  A knock takes a Fisherman a hook on a building drags as any unit: neither its start nor its update tests that state, whether the knock starts as the hook drags him or is already running when the hook lands. The hook drags him on, on its own step, while the knock lifts him. The hero Giant's slap stuns him with its knock, which switches his targeting off, so the hook lets him go where he is on its next step and he stands under the rest of the knock (knock-following-building-v1). A knock's update that finds him still dragged with his targeting on (a knock with no stun, an uppercut running when the hook lands) is refused: no recording holds a drag of several steps under a knock.
 
   A unit dashing under a row with no jump height (a Golden Knight's chain dash) is not put down: the knock's own code tests no dash. So it is knocked as it dashes, its dash going on under the knock's tags and arc, and the push that came with the knock (the hero Giant's slap, the uppercut) carries it as it dashes.
 
