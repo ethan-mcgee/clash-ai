@@ -65,6 +65,20 @@ def test_self_play_draws_most_the_snapshots_the_learner_loses_to_and_never_none(
     assert set(draw_without_replacement(rng, w[:1], 5).tolist()) == {0}  # fewer than asked: all
 
 
+def test_tensorboard_gets_every_number_of_an_iteration_by_section_and_pilot():
+    from clashai.train.ppo import tensorboard_scalars
+
+    row = {"iteration": 7, "score": 0.6, "warmup": False, "entropy": 0.2, "new_thing": 3,
+           "mirror_score": None, "piggies_abilities_per_minute": 1.3,
+           "by_pilot": {"ppo5": {"games": 4, "score": 0.5, "plays_per_minute": 11.0},
+                        "ppo3": {"games": 0, "score": None, "plays_per_minute": 9.0}}}
+    assert tensorboard_scalars(row) == {
+        "score/score": 0.6, "policy/entropy": 0.2, "other/new_thing": 3.0,
+        "behaviour/piggies_abilities_per_minute": 1.3,
+        "pilot/ppo5/games": 4.0, "pilot/ppo5/score": 0.5, "pilot/ppo5/plays_per_minute": 11.0,
+        "pilot/ppo3/games": 0.0, "pilot/ppo3/plays_per_minute": 9.0}
+
+
 def test_game_outcomes_reach_back_to_each_games_rows_and_leave_unfinished_games_unknown():
     from clashai.train.ppo import game_outcomes
 

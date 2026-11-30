@@ -60,7 +60,8 @@ often the pilot itself plays.
 
 A run writes ``<runs>/ppo/<name>/``: ``last.pt`` (with the optimiser and the leagues, to resume),
 ``pool/iter_NNNNN.pt`` every ``--snapshot-every`` iterations (playable by the scorecard),
-``best.pt``, ``metrics.jsonl`` (one line an iteration) and ``evals.jsonl`` (one per scorecard).
+``best.pt``, ``metrics.jsonl`` (one line an iteration) and ``evals.jsonl`` (one per scorecard);
+with ``--tensorboard``, the same numbers in ``tensorboard/`` for ``tensorboard --logdir <runs>/ppo``.
 """
 
 from __future__ import annotations
@@ -244,6 +245,32 @@ def draw_without_replacement(rng: np.random.Generator, weights: np.ndarray, k: i
     return rng.choice(len(weights), k, replace=False, p=weights / weights.sum())
 
 
+TB_SECTIONS = {
+    "score": ("score", "score_by_frequency", "games", "mirror_score", "mirror_games",
+              "self_play_score", "self_play_games", "self_play_piggies_games", "game_seconds"),
+    "behaviour": ("plays_per_minute", "piggies_plays_per_minute", "piggies_abilities_per_minute"),
+    "critic": ("explained_variance", "result_sign_acc", "result_mse", "value_loss"),
+    "policy": ("kl_ref", "kl_coef", "approx_kl", "clip_frac", "entropy", "policy_loss"),
+    "speed": ("rollout_s", "update_s", "minutes", "decisions"),
+}
+"""TensorBoard's sections for the metrics of an iteration; any other number goes under "other"."""
+
+
+def tensorboard_scalars(row: dict) -> dict[str, float]:
+    """An iteration's metrics as TensorBoard tags (``section/name``): each pilot's under
+    ``pilot/<name>/``, and only numbers."""
+    section = {key: sec for sec, keys in TB_SECTIONS.items() for key in keys}
+    out = {}
+    for key, val in row.items():
+        if key == "by_pilot":
+            for name, x in val.items():
+                out.update({f"pilot/{name}/{k}": float(v) for k, v in x.items()
+                            if isinstance(v, (int, float))})
+        elif isinstance(val, (int, float)) and not isinstance(val, bool) and key != "iteration":
+            out[f"{section.get(key, 'other')}/{key}"] = float(val)
+    return out
+
+
 def adapt_kl(coef: float, kl: float, target: float, low: float = 1e-3, high: float = 10.0) -> float:
     """The KL weight for the next iteration: raised by half when the drift ``kl`` is past 1.5
     times ``target``, lowered by a third when it is under half of it. A target of 0 keeps it."""
@@ -326,6 +353,9 @@ def main(argv: list[str] | None = None) -> None:
                         "most often those the learner does worst against (pfsp), redrawn as "
                         "each snapshot is added")
     p.add_argument("--resume", action="store_true", help="carry on from the run's last.pt")
+    p.add_argument("--tensorboard", action="store_true",
+                   help="also write every iteration's metrics and every scorecard to "
+                        "<run>/tensorboard, for `tensorboard --logdir <runs>/ppo`")
     p.add_argument("--iters", type=int, default=100000)
     p.add_argument("--hours", type=float, default=0, help="stop after this long (0: never)")
     p.add_argument("--envs", type=int, default=1024)
@@ -596,6 +626,12 @@ def main(argv: list[str] | None = None) -> None:
     crit = [torch.zeros(n, max(1, critic_net.config.lstm), device=device) for _ in range(2)]
     log = open(out_dir / "metrics.jsonl", "a", encoding="utf-8")
     evals = open(out_dir / "evals.jsonl", "a", encoding="utf-8")
+    tb = None
+    if args.tensorboard:
+        from torch.utils.tensorboard import SummaryWriter
+
+        # A resumed run drops what it had logged past its last.pt, as metrics.jsonl keeps going.
+        tb = SummaryWriter(str(out_dir / "tensorboard"), purge_step=start_iter or None)
     t_start = time.time() - elapsed  # --hours counts the whole run
     arange = np.arange(n)
 
@@ -684,6 +720,13 @@ def main(argv: list[str] | None = None) -> None:
         r = evaluator(checkpoint)
         evals.write(json.dumps({"iteration": it, "checkpoint": label, **r}) + "\n")
         evals.flush()
+        if tb:  # at the snapshot's iteration count: 0 for the start
+            tb.add_scalar("scorecard/score", r["score"], it + 1)
+            for name, x in r["by_pilot"].items():
+                tb.add_scalar(f"scorecard/vs_{name}", x, it + 1)
+            for deck, x in r["by_deck"].items():
+                tb.add_scalar(f"scorecard_deck/{deck}", x, it + 1)
+            tb.flush()
         worst = sorted(r["by_deck"].items(), key=lambda kv: kv[1])[:3]
         each = "" if len(r["by_pilot"]) < 2 else " (" + ", ".join(
             f"vs {name} {x:.3f}" for name, x in r["by_pilot"].items()) + ")"
@@ -965,6 +1008,10 @@ def main(argv: list[str] | None = None) -> None:
                         "plays_per_minute": pilot_acts[j, 1] / max(1, pilot_acts[j, 0]) * 240}
             log.write(json.dumps(row) + "\n")
             log.flush()
+            if tb:
+                for tag, val in tensorboard_scalars(row).items():
+                    tb.add_scalar(tag, val, it)
+                tb.flush()
             fmt = lambda x, f="{:.3f}": "-" if x is None else f.format(x)
             print(f"iter {it}: {len(finished)} games, score {fmt(row['score'])} "
                   f"(by frequency {fmt(row['score_by_frequency'])}), mirror "
@@ -1033,6 +1080,8 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         log.close()
         evals.close()
+        if tb:
+            tb.close()
         v.close()
     print(f"done; checkpoints in {out_dir}")
 

@@ -250,7 +250,7 @@ def test_several_pilots_and_the_snapshot_history_play_score_and_resume(tmp_path,
               "--snapshot-every", "2", "--eval-seeds", "1", "--eval-every", "100",
               "--pilots", f"{paths_['start']}:0.5", f"{paths_['other']}:0.5",
               "--snapshot-history", "pfsp", "--pool", "2", "--mirror-share", "0",
-              "--self-play-share", "0.5", "--threads", "2", "--lr", "1e-9"]
+              "--self-play-share", "0.5", "--threads", "2", "--lr", "1e-9", "--tensorboard"]
     ppo.main([*common, "--iters", "24"])
     run = tmp_path / "ppo" / "pilots"
     rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
@@ -282,3 +282,14 @@ def test_several_pilots_and_the_snapshot_history_play_score_and_resume(tmp_path,
     torch.save(old, run / "last.pt")
     ppo.main([*common, "--iters", "26", "--resume"])
     assert len((run / "metrics.jsonl").read_text().splitlines()) == 26
+
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    board = EventAccumulator(str(run / "tensorboard"))
+    board.Reload()
+    tags = board.Tags()["scalars"]
+    assert {"score/score", "behaviour/piggies_abilities_per_minute", "pilot/other/score",
+            "scorecard/score", "scorecard/vs_start"} <= set(tags)
+    steps = [e.step for e in board.Scalars("speed/rollout_s")]
+    assert sorted(set(steps)) == list(range(26))  # each iteration once, across the resumes
+    assert [e.step for e in board.Scalars("scorecard/score")] == [0]
