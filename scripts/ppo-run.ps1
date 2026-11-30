@@ -22,6 +22,9 @@ the attempt in progress too, end its python.exe as well.
 The data root is CLASHAI_DATA (default D:\ml-data\clash-ai). TORCHINDUCTOR_CACHE_DIR and
 TRITON_CACHE_DIR default to folders under <data>\cache, so --compile's kernels are kept.
 #>
+# By name only: an option that takes several values (--pilots a b c) would otherwise have its later
+# values bound by position to -After and -Restarts.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)] [string]$Name,
     [string]$After,
