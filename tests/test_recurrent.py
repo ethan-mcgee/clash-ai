@@ -206,7 +206,7 @@ def test_self_play_across_decks_plays_other_decks_against_snapshots(tmp_path, mo
               "--self-play-focus", "0.5", "--threads", "2", "--lr", "1e-9"]
     ppo.main([*common, "--iters", "20"])
     log = tmp_path / "ppo" / "selfplay" / "metrics.jsonl"
-    rows = [json.loads(line) for line in open(log)]
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert sum(r["games"] + r["mirror_games"] for r in rows) == 0
     played = sum(r["self_play_games"] for r in rows)
     piggies = sum(r["self_play_piggies_games"] for r in rows)
@@ -214,5 +214,5 @@ def test_self_play_across_decks_plays_other_decks_against_snapshots(tmp_path, mo
     last = torch.load(tmp_path / "ppo" / "selfplay" / "last.pt", weights_only=False)
     assert sum(last["league"]["games"]) == 0
     ppo.main([*common, "--iters", "21", "--resume"])
-    rows = [json.loads(line) for line in open(log)]
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(rows) == 21 and rows[-1]["minutes"] >= rows[-2]["minutes"]
