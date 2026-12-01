@@ -122,9 +122,9 @@ The project also runs in a WSL 2 instance of its own, `clash-ai` (Ubuntu 24.04),
 |---|---|
 | This repo | `~/clash-ai`, on the instance's own disk (not under `/mnt/c`, which is slow and synced by OneDrive) |
 | Data root | `/data/clash-ai` (`CLASHAI_DATA`), with the same layout as `D:\ml-data\clash-ai` |
-| Python venv | `/data/clash-ai/venv`: the Windows environment's versions (PyTorch 2.5.1 CUDA 12.4, NumPy 2.5.5, JPype 1.7.1) |
+| Python venv | `/data/clash-ai/venv-compile`: the same versions as the Windows `venv-compile` (PyTorch 2.10.0 CUDA 12.8 with Triton 3.6, NumPy 2.5.5, JPype 1.7.1, TensorBoard 2.21). The older `/data/clash-ai/venv` (PyTorch 2.5.1) is kept but no longer on `PATH` |
 | JDK | `openjdk-21-jdk-headless`; `clashai` finds it under `/usr/lib/jvm` |
-| Environment | `~/.clashai-env`, read by login shells: `CLASHAI_DATA`, `CLASHAI_JAVA_HOME` and the venv on `PATH` |
+| Environment | `~/.clashai-env`, read by login shells: `CLASHAI_DATA`, `CLASHAI_JAVA_HOME`, the compile caches under `/data/clash-ai/cache` and `venv-compile` on `PATH` |
 
 Set-up, from Windows:
 
@@ -144,3 +144,28 @@ then, inside the instance: `apt-get install openjdk-21-jdk-headless python3.12-v
   wsl -d clash-ai -- tail -f /data/clash-ai/runs/wsl-my-run.log
   powershell -ExecutionPolicy Bypass -File scripts\wsl-run.ps1 -Name my-run -Stop
   ```
+
+### PPO runs in WSL (from ppo6)
+
+PPO runs in WSL from ppo6 on. On 2026-11-30, a 30-iteration benchmark of ppo6's settings with the same packages on both systems measured:
+
+| | Windows (triton-windows) | WSL |
+|---|---:|---:|
+| Iteration with the policy update | 63.0 s | 58.0 s |
+| Warm-up iteration (games and critic) | 44.6 s | 40.6 s |
+| In-run scorecard, 1,560 games | 334 s | 289 s |
+
+The scorecard's games were identical on both. The first compile in WSL took about 11 minutes, once; its kernels are kept under `/data/clash-ai/cache`.
+
+`scripts/ppo-run.sh` is `ppo-run.ps1`'s twin: it resumes after a crash, honours a STOP file in the run's folder, can wait for a previous run (`--after`), and with `--copy-to` copies the run (without its snapshot pool) back to D: after each attempt. Start it from Windows through `wsl-run.ps1`, which keeps the PC awake:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\wsl-run.ps1 -Name ppo6 -Command "bash scripts/ppo-run.sh --copy-to /mnt/d/ml-data/clash-ai/runs/ppo ppo6 --init /data/clash-ai/runs/ppo/ppo5/best.pt ..."
+wsl -d clash-ai -- tail -f /data/clash-ai/runs/ppo/ppo6/console.log
+```
+
+- **Code:** the WSL checkout `~/clash-ai` runs whatever it has checked out. Changes are made on Windows, pushed, and pulled there (`git -C ~/clash-ai pull`) before a run starts, never while one is going.
+- **Checkpoints a run needs** (its `--init` and pilots) are copied into `/data/clash-ai/runs` first.
+- **TensorBoard** runs in WSL and opens in the Windows browser at http://localhost:6006:
+  `wsl -d clash-ai -- bash -lc "tensorboard --logdir /data/clash-ai/runs/ppo"`
+- **Stopping:** `wsl-run.ps1 -Name <run> -Stop` ends the attempt in progress; a STOP file only prevents the next one.

@@ -7,15 +7,24 @@ The learner starts from an imitation checkpoint (``--init``, the generalist) and
 from a random seat in ``--envs`` battles at once. Every game draws its opponent:
 
 - a deck from :class:`clashai.train.league.League` (the decks Piggies EQ meets in the replays,
-  never a held-out one, weighted toward those it loses to), piloted by the reference network
-  (``--reference``, the generalist), frozen;
-- or, with probability ``--mirror-share``, Piggies EQ piloted by one of the learner's own recent
+  never a held-out one, weighted toward those it loses to), piloted by a frozen network: the
+  reference (``--reference``, by default ``--init``), or one of ``--pilots`` drawn by its weight.
+  Each pilot keeps its own record of the decks the learner loses to. A single pilot gets
+  exploited: FirstLight_CR's run against one frozen opponent won 80% largely through games where
+  it barely played, and ppo4 and ppo5 gained two to three times more against their pilot than
+  against an unseen one;
+- or, with probability ``--mirror-share``, Piggies EQ piloted by one of the learner's own
   snapshots, so it also plays against what it is becoming;
 - or, with probability ``--self-play-share``, self-play across decks: the learner plays Piggies EQ
-  (with probability ``--self-play-focus``) or a deck drawn from the replays, against a recent
-  snapshot of itself piloting another drawn deck. The learner then also learns other decks, so its
-  snapshots are an opponent that keeps improving across the metagame (FirstLight_CR's General
-  agent trained on about half self-play). These games stay out of the league's matchup counts.
+  (with probability ``--self-play-focus``) or a deck drawn from the replays, against a snapshot of
+  itself piloting another drawn deck. The learner then also learns other decks, so its snapshots
+  are an opponent that keeps improving across the metagame (FirstLight_CR's General agent trained
+  on about half self-play). These games stay out of the league's matchup counts.
+
+The snapshots are the last ``--pool``, drawn evenly, or with ``--snapshot-history pfsp``, ``--pool``
+drawn from the start and every snapshot of the run by :func:`pfsp_weight` (most often those the
+learner loses to or is level with), redrawn each time a snapshot is added, so it keeps beating its
+older selves.
 
 Each decision's reward is the game's result at its end (+1, -1, 0 for a draw) plus potential-based
 shaping, ``gamma * phi(next) - phi(now)`` with ``phi = --shaping * (own tower share - enemy tower
@@ -30,8 +39,8 @@ learner's own decisions, which keeps its play near human play; the weight is adj
 iteration to hold that divergence near ``--kl-target``.
 
 Every ``--eval-every`` iterations after the warm-up, the snapshot plays a short scorecard
-(``--eval-seeds`` seeds against each reference deck, piloted by the reference), and the best is
-copied to ``best.pt``: the training
+(``--eval-seeds`` seeds against each reference deck, piloted by each league pilot, the pilots'
+scores weighted as the league draws them), and the best is copied to ``best.pt``: the training
 score drifts with the league's draws, the scorecard does not. With ``--patience``, the run stops
 after that many scorecards in a row without beating the best by ``--min-gain``. ``--hours``
 counts the whole run, across resumes.
@@ -45,9 +54,14 @@ rollout had at its start, rather than on single decisions; the restart steps ins
 weight. A recurrent critic values the rollout in order, its state carried from one rollout to the
 next. Without any recurrent network nothing changes.
 
-A run writes ``<runs>/ppo/<name>/``: ``last.pt`` (with the optimiser and the league, to resume),
+Each iteration also logs the learner's plays and abilities a minute with Piggies EQ (the exit
+test's behaviour check measures the same), and with several pilots, each pilot's score and how
+often the pilot itself plays.
+
+A run writes ``<runs>/ppo/<name>/``: ``last.pt`` (with the optimiser and the leagues, to resume),
 ``pool/iter_NNNNN.pt`` every ``--snapshot-every`` iterations (playable by the scorecard),
-``best.pt``, ``metrics.jsonl`` (one line an iteration) and ``evals.jsonl`` (one per scorecard).
+``best.pt``, ``metrics.jsonl`` (one line an iteration) and ``evals.jsonl`` (one per scorecard);
+with ``--tensorboard``, the same numbers in ``tensorboard/`` for ``tensorboard --logdir <runs>/ppo``.
 """
 
 from __future__ import annotations
@@ -191,6 +205,72 @@ class Pilots:
         return self.nets[path]
 
 
+def parse_pilot(spec: str) -> tuple[str, float]:
+    """``PATH[:WEIGHT]`` as (path, weight). The weight is read after the last colon only when it
+    is a number, so a Windows path with its drive letter (``D:\\runs\\best.pt``) keeps it."""
+    head, sep, tail = spec.rpartition(":")
+    if sep and len(head) > 1:
+        try:
+            weight = float(tail)
+        except ValueError:
+            pass
+        else:
+            if not weight > 0:
+                raise ValueError(f"a pilot's weight must be above 0: {spec}")
+            return head, weight
+    return spec, 1.0
+
+
+def pilot_name(path: str, taken: set[str]) -> str:
+    """A short name for a pilot in the logs: its run's folder (``ppo5``), made unique."""
+    name = Path(path).parent.name or Path(path).stem
+    base, k = name, 2
+    while name in taken:
+        name, k = f"{base}-{k}", k + 1
+    return name
+
+
+def pfsp_weight(score: float, games: int) -> float:
+    """How often self-play draws a past snapshot: most when the learner loses to it, a lot when
+    they are level, a little when it wins easily, never nothing. ``score`` is the learner's total
+    score against it over ``games`` (a draw counting half); 0.5 before any game. The shape is
+    FirstLight_CR's (prioritised fictitious self-play)."""
+    p = score / games if games else 0.5
+    return 0.05 + 0.7 * p * (1 - p) + 0.3 * (1 - p) ** 2
+
+
+def draw_without_replacement(rng: np.random.Generator, weights: np.ndarray, k: int) -> np.ndarray:
+    """``k`` indices drawn by ``weights`` without replacement (all of them when there are fewer)."""
+    k = min(k, len(weights))
+    return rng.choice(len(weights), k, replace=False, p=weights / weights.sum())
+
+
+TB_SECTIONS = {
+    "score": ("score", "score_by_frequency", "games", "mirror_score", "mirror_games",
+              "self_play_score", "self_play_games", "self_play_piggies_games", "game_seconds"),
+    "behaviour": ("plays_per_minute", "piggies_plays_per_minute", "piggies_abilities_per_minute"),
+    "critic": ("explained_variance", "result_sign_acc", "result_mse", "value_loss"),
+    "policy": ("kl_ref", "kl_coef", "approx_kl", "clip_frac", "entropy", "policy_loss"),
+    "speed": ("rollout_s", "update_s", "minutes", "decisions"),
+}
+"""TensorBoard's sections for the metrics of an iteration; any other number goes under "other"."""
+
+
+def tensorboard_scalars(row: dict) -> dict[str, float]:
+    """An iteration's metrics as TensorBoard tags (``section/name``): each pilot's under
+    ``pilot/<name>/``, and only numbers."""
+    section = {key: sec for sec, keys in TB_SECTIONS.items() for key in keys}
+    out = {}
+    for key, val in row.items():
+        if key == "by_pilot":
+            for name, x in val.items():
+                out.update({f"pilot/{name}/{k}": float(v) for k, v in x.items()
+                            if isinstance(v, (int, float))})
+        elif isinstance(val, (int, float)) and not isinstance(val, bool) and key != "iteration":
+            out[f"{section.get(key, 'other')}/{key}"] = float(val)
+    return out
+
+
 def adapt_kl(coef: float, kl: float, target: float, low: float = 1e-3, high: float = 10.0) -> float:
     """The KL weight for the next iteration: raised by half when the drift ``kl`` is past 1.5
     times ``target``, lowered by a third when it is under half of it. A target of 0 keeps it."""
@@ -216,12 +296,16 @@ def game_outcomes(dones: np.ndarray, results: np.ndarray) -> np.ndarray:
 
 class Evaluator:
     """A short scorecard: Piggies EQ, piloted by a checkpoint, against every reference deck
-    piloted by the reference network, on fixed seeds, 2 games each (both seats)."""
+    piloted by each league pilot, on fixed seeds, 2 games each (both seats). The score is the
+    pilots' scores weighted as the league draws them; with one pilot, the plain mean over decks.
 
-    def __init__(self, reference_path: str, seeds: int, threads: int | None):
+    ``pilots`` is ``[(path, weight, name)]``."""
+
+    def __init__(self, pilots: list[tuple[str, float, str]], seeds: int, threads: int | None):
         from ..model.policy import NetPolicy
 
-        self.opponent = NetPolicy(reference_path, name="reference")
+        self.opponents = [(NetPolicy(path, name=name), weight, name)
+                          for path, weight, name in pilots]
         self.seeds = list(range(EVAL_SEEDS[0], EVAL_SEEDS[0] + seeds))
         self.threads = threads
 
@@ -231,16 +315,24 @@ class Evaluator:
         from ..model.policy import NetPolicy
 
         policy = NetPolicy(checkpoint, name="learner")
-        # Every deck side by side in one vector, rather than deck by deck.
-        played = play_matches([(Side(policy, PIGGIES_EQ), Side(self.opponent, d))
-                               for d in REFERENCE_DECKS.values()], self.seeds,
-                              threads=self.threads)
-        by_deck = {name: float(np.mean([g.score for g in games]))
-                   for name, games in zip(REFERENCE_DECKS, played, strict=True)}
+        # Every deck against every pilot side by side in one vector.
+        matches = [(Side(policy, PIGGIES_EQ), Side(opponent, d))
+                   for opponent, _, _ in self.opponents for d in REFERENCE_DECKS.values()]
+        played = play_matches(matches, self.seeds, threads=self.threads)
+        total = sum(weight for _, weight, _ in self.opponents)
+        by_pilot, by_deck = {}, dict.fromkeys(REFERENCE_DECKS, 0.0)
+        for j, (_, weight, name) in enumerate(self.opponents):
+            games = played[j * len(REFERENCE_DECKS):(j + 1) * len(REFERENCE_DECKS)]
+            scores = {deck: float(np.mean([g.score for g in gs]))
+                      for deck, gs in zip(REFERENCE_DECKS, games, strict=True)}
+            by_pilot[name] = float(np.mean(list(scores.values())))
+            for deck, x in scores.items():
+                by_deck[deck] += weight / total * x
         del policy
         torch.cuda.empty_cache()
-        return {"score": float(np.mean(list(by_deck.values()))), "by_deck": by_deck,
-                "games": len(by_deck) * 2 * len(self.seeds)}
+        score = sum(weight / total * by_pilot[name] for _, weight, name in self.opponents)
+        return {"score": float(score), "by_deck": by_deck, "by_pilot": by_pilot,
+                "games": len(matches) * 2 * len(self.seeds)}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -251,7 +343,19 @@ def main(argv: list[str] | None = None) -> None:
                    help="checkpoint the critic starts from (default: --init's), such as one whose "
                         "value head was fitted with bc --value-only")
     p.add_argument("--reference", help="the frozen pilot and KL anchor (default: --init's)")
+    p.add_argument("--pilots", nargs="+", metavar="PATH[:WEIGHT]",
+                   help="the networks that pilot the league's decks, each drawn by its weight "
+                        "(default: the reference alone); each keeps its own record of the decks "
+                        "the learner loses to")
+    p.add_argument("--snapshot-history", choices=("recent", "pfsp"), default="recent",
+                   help="the snapshots mirror and self-play games draw on: the last --pool, "
+                        "evenly (recent), or --pool drawn from the start and every snapshot, "
+                        "most often those the learner does worst against (pfsp), redrawn as "
+                        "each snapshot is added")
     p.add_argument("--resume", action="store_true", help="carry on from the run's last.pt")
+    p.add_argument("--tensorboard", action="store_true",
+                   help="also write every iteration's metrics and every scorecard to "
+                        "<run>/tensorboard, for `tensorboard --logdir <runs>/ppo`")
     p.add_argument("--iters", type=int, default=100000)
     p.add_argument("--hours", type=float, default=0, help="stop after this long (0: never)")
     p.add_argument("--envs", type=int, default=1024)
@@ -338,8 +442,30 @@ def main(argv: list[str] | None = None) -> None:
     net.train()
     critic_net.train()
     spec, k = net.spec, net.config.max_entities
-    pilots = Pilots(device, args.pool + 1)
-    reference = pilots.get(reference_path)
+    # Snapshots, loaded as games need them. With --snapshot-history pfsp, games still going when
+    # the candidates are redrawn keep their snapshot, so two draws' worth are kept.
+    pilots = Pilots(device, (2 if args.snapshot_history == "pfsp" else 1) * args.pool + 1)
+    reference, _ = load_net(reference_path, device)
+    reference.eval()
+
+    def same_file(a, b) -> bool:
+        return Path(a).resolve() == Path(b).resolve()
+
+    # The league's pilots, loaded once and kept: (path, weight, name). The reference keeps its own
+    # path string, so its rows go through the one pass that also scores the learner's actions.
+    league_pilots: list[tuple[str, float, str]] = []
+    for spec_text in args.pilots or [reference_path]:
+        path, w = parse_pilot(spec_text)
+        if same_file(path, reference_path):
+            path = reference_path
+        if any(same_file(path, q) for q, _, _ in league_pilots):
+            raise SystemExit(f"--pilots names {path} twice")
+        league_pilots.append((path, w, pilot_name(path, {nm for _, _, nm in league_pilots})))
+    league_nets = {path: reference if path == reference_path else load_net(path, device)[0].eval()
+                   for path, _, _ in league_pilots}
+    pilot_paths = [path for path, _, _ in league_pilots]
+    pilot_weights = np.array([w for _, w, _ in league_pilots], np.float64)
+    pilot_weights /= pilot_weights.sum()
     seq = args.seq or (16 if net.config.lstm or critic_net.config.lstm else 0)
     if seq and (args.steps % seq or args.minibatch % seq):
         raise SystemExit("--steps and --minibatch must be multiples of --seq")
@@ -349,7 +475,11 @@ def main(argv: list[str] | None = None) -> None:
     critic_opt = torch.optim.AdamW(critic_net.parameters(), lr=args.critic_lr,
                                    betas=(0.9, 0.999), eps=1e-5, weight_decay=0.0)
     decks, held = opponent_decks()
-    league = League(decks, uniform=1 - args.hard_share)
+    # One league per pilot: the decks the learner loses to depend on who pilots them.
+    leagues = {path: League(decks, uniform=1 - args.hard_share) for path in pilot_paths}
+    league = leagues[pilot_paths[0]]  # the first pilot's, for the deck pool's frequencies
+    # Each snapshot's record against the learner, for --snapshot-history pfsp: [score, games].
+    snapshot_record: dict[str, list[float]] = {}
     start_iter = 0
     kl_coef = args.kl_coef
     best_eval = -1.0
@@ -358,7 +488,13 @@ def main(argv: list[str] | None = None) -> None:
     if resume:
         opt.load_state_dict(resume["optimizer"])
         critic_opt.load_state_dict(resume["critic_optimizer"])
-        league.load_state_dict(resume["league"])
+        saved = resume.get("leagues") or [[reference_path, resume["league"]]]  # older runs: one
+        for path, state in saved:
+            for p in pilot_paths:
+                if same_file(p, path):
+                    leagues[p].load_state_dict(state)
+        snapshot_record = {path: list(rec) for path, rec in
+                           resume.get("snapshot_record", {}).items()}
         start_iter = resume["iteration"] + 1
         kl_coef = resume["kl_coef"]
         best_eval = resume.get("best_eval", -1.0)
@@ -368,6 +504,10 @@ def main(argv: list[str] | None = None) -> None:
     (out_dir / "args.json").write_text(json.dumps(vars(args), indent=1))
     print(f"{len(decks)} opponent decks ({sum(d.met for d in decks):,} games in the replays; "
           f"{held} against held-out decks left out); reference {reference_path}", flush=True)
+    if len(league_pilots) > 1 or args.pilots:
+        print("league pilots: " + ", ".join(f"{name} {w:.0%} ({path})" for (path, _, name), w
+                                             in zip(league_pilots, pilot_weights, strict=True)),
+              flush=True)
 
     n, steps = args.envs, args.steps
     value_scale = 1.0 + args.shaping  # returns reach past +-1 when the towers and the result differ
@@ -376,7 +516,7 @@ def main(argv: list[str] | None = None) -> None:
     v.set_autoreset_seeds(EVAL_SEEDS[1] + 1, 2**31 - 1)
     slot_evo = s.slot_evolution
     piggies_slots = PIGGIES_EQ.slots(slot_evo)
-    evaluator = Evaluator(reference_path, args.eval_seeds, args.threads) if args.eval_seeds else None
+    evaluator = Evaluator(league_pilots, args.eval_seeds, args.threads) if args.eval_seeds else None
 
     # Each battle's current game: the learner's seat, its opponent and how it was drawn.
     seat = rng.integers(0, 2, n)
@@ -387,22 +527,38 @@ def main(argv: list[str] | None = None) -> None:
     weight = np.ones(n)            # replay frequency / draw probability, for the weighted score
     replay_freq = league.met / league.met.sum()
 
+    # The snapshots mirror and self-play games draw on, with their draw weights.
+    snapshot_choice: list = [[], None]
+
+    def choose_snapshots():
+        """With --snapshot-history pfsp, --pool candidates from the start and every snapshot,
+        drawn by pfsp_weight; called at the start and each time a snapshot is added."""
+        candidates = [str(init), *pool]
+        if args.snapshot_history == "recent":
+            snapshot_choice[:] = [pool[-args.pool:] or [str(init)], None]
+            return
+        w = np.array([pfsp_weight(*snapshot_record.get(c, (0.0, 0))) for c in candidates])
+        picked = draw_without_replacement(rng, w, args.pool)
+        snapshot_choice[:] = [[candidates[j] for j in picked], w[picked] / w[picked].sum()]
+
     def draw(i):
         """The next game of battle ``i``: (seat, opponent deck, pilot, weight, learner's deck,
         kind)."""
         u = rng.random()
         seat_i = int(rng.integers(0, 2))
         if u < args.mirror_share + args.self_play_share:
-            snapshots = pool[-args.pool:] or [str(init)]
-            snap = snapshots[rng.integers(len(snapshots))]
+            snapshots, snap_p = snapshot_choice
+            snap = snapshots[rng.integers(len(snapshots))] if snap_p is None else \
+                snapshots[rng.choice(len(snapshots), p=snap_p)]
             if u < args.mirror_share:
                 return seat_i, -1, snap, 0.0, -1, MIRROR
             mine = -1 if rng.random() < args.self_play_focus else \
                 int(rng.choice(len(decks), p=replay_freq))
             return seat_i, int(rng.choice(len(decks), p=replay_freq)), snap, 0.0, mine, SELF_PLAY
-        probs = league_probs[0]
+        j = 0 if len(pilot_paths) == 1 else int(rng.choice(len(pilot_paths), p=pilot_weights))
+        probs = league_probs[j]
         d = int(rng.choice(len(decks), p=probs))
-        return seat_i, d, reference_path, replay_freq[d] / probs[d], -1, LEAGUE
+        return seat_i, d, pilot_paths[j], replay_freq[d] / probs[d], -1, LEAGUE
 
     def deck_of(d):
         return (list(PIGGIES_EQ.cards), piggies_slots) if d < 0 else \
@@ -412,7 +568,8 @@ def main(argv: list[str] | None = None) -> None:
         opp, me = deck_of(d), deck_of(mine)
         return (me, opp) if seat_i == 0 else (opp, me)
 
-    league_probs = [league.probabilities()]  # refreshed each iteration
+    league_probs = [leagues[path].probabilities() for path in pilot_paths]  # refreshed each iteration
+    choose_snapshots()
     games = [draw(i) for i in range(n)]
     seat = np.array([g[0] for g in games])
     deck = np.array([g[1] for g in games])
@@ -426,6 +583,12 @@ def main(argv: list[str] | None = None) -> None:
             [sd[0][1] for sd in sides], [sd[1][1] for sd in sides])
     pending: dict[int, tuple] = {}  # battle -> its next game, taking effect after the restart step
     restarting = np.zeros(n, bool)
+
+    def pilot_index(path: str, kind_i: int) -> int:
+        """Which league pilot plays a game: its index in --pilots, -1 for a snapshot's game."""
+        return pilot_paths.index(path) if kind_i == LEAGUE else -1
+
+    pid = np.array([pilot_index(pilot[i], kind[i]) for i in range(n)])
 
     hi, ei = spec.header_ints, spec.entity_ints
     width_ints = k * ei
@@ -452,7 +615,8 @@ def main(argv: list[str] | None = None) -> None:
     # it, and the opponent's seat as its pilot (the reference or a snapshot) reads it.
     seats_own = Seats(n, net.config.lstm, spec, device)
     seats_shadow = Seats(n, reference.config.lstm, spec, device)
-    seats_opp = Seats(n, max(reference.config.lstm, net.config.lstm), spec, device)
+    seats_opp = Seats(n, max(net.config.lstm, *(m.config.lstm for m in league_nets.values())),
+                      spec, device)
     # The cores' states before each sequence's first decision, for the update; and the critic's
     # running state, carried from one rollout to the next.
     blocks = steps // seq if seq else 0
@@ -462,6 +626,12 @@ def main(argv: list[str] | None = None) -> None:
     crit = [torch.zeros(n, max(1, critic_net.config.lstm), device=device) for _ in range(2)]
     log = open(out_dir / "metrics.jsonl", "a", encoding="utf-8")
     evals = open(out_dir / "evals.jsonl", "a", encoding="utf-8")
+    tb = None
+    if args.tensorboard:
+        from torch.utils.tensorboard import SummaryWriter
+
+        # A resumed run drops what it had logged past its last.pt, as metrics.jsonl keeps going.
+        tb = SummaryWriter(str(out_dir / "tensorboard"), purge_step=start_iter or None)
     t_start = time.time() - elapsed  # --hours counts the whole run
     arange = np.arange(n)
 
@@ -550,8 +720,17 @@ def main(argv: list[str] | None = None) -> None:
         r = evaluator(checkpoint)
         evals.write(json.dumps({"iteration": it, "checkpoint": label, **r}) + "\n")
         evals.flush()
+        if tb:  # at the snapshot's iteration count: 0 for the start
+            tb.add_scalar("scorecard/score", r["score"], it + 1)
+            for name, x in r["by_pilot"].items():
+                tb.add_scalar(f"scorecard/vs_{name}", x, it + 1)
+            for deck, x in r["by_deck"].items():
+                tb.add_scalar(f"scorecard_deck/{deck}", x, it + 1)
+            tb.flush()
         worst = sorted(r["by_deck"].items(), key=lambda kv: kv[1])[:3]
-        print(f"  scorecard {label}: {r['score']:.3f} over {r['games']} games "
+        each = "" if len(r["by_pilot"]) < 2 else " (" + ", ".join(
+            f"vs {name} {x:.3f}" for name, x in r["by_pilot"].items()) + ")"
+        print(f"  scorecard {label}: {r['score']:.3f}{each} over {r['games']} games "
               f"(weakest: {', '.join(f'{d} {x:.0%}' for d, x in worst)}) [{time.time() - t:.0f} s]",
               flush=True)
         return r["score"]
@@ -562,12 +741,16 @@ def main(argv: list[str] | None = None) -> None:
         for it in range(start_iter, args.iters):
             t0 = time.time()
             warm = it < args.critic_warmup
-            league_probs[0] = league.probabilities()
+            league_probs[:] = [leagues[path].probabilities() for path in pilot_paths]
             net.eval()
-            finished = []  # (score, deck, weight, ticks) of the league games, mirror games apart
+            finished = []  # (score, deck, weight, ticks, pilot) of the league games
             mirror_scores = []
             self_play = []  # (score, the learner played Piggies EQ) of the self-play games
             plays = 0
+            # The learner's decisions, plays and abilities with Piggies EQ, and each league
+            # pilot's decisions and plays: a pilot that stops playing makes wins cheap.
+            piggies = np.zeros(3, np.int64)
+            pilot_acts = np.zeros((len(pilot_paths), 2), np.int64)
             for t in range(steps):
                 obs_all = v.observations
                 masks_all = v.masks
@@ -606,9 +789,9 @@ def main(argv: list[str] | None = None) -> None:
                                                    both_mask[r:], actions)
                     # The reference follows the learner's seat through the learner's actions.
                     seats_shadow.update(shadow_state, both_header[r:], actions)
-                    for path in {pl for pl in pilot if pl != reference_path}:
+                    for path in sorted({pl for pl in pilot if pl != reference_path}):
                         rows = np.flatnonzero([pl == path for pl in pilot])
-                        snap = pilots.get(path)
+                        snap = league_nets.get(path) or pilots.get(path)
                         sout, snap_header = forward(snap, opp[rows], seats_opp.memory(snap, rows))
                         a, _ = sample(snap, sout, torch.from_numpy(opp_mask[rows]).to(device),
                                       gen)
@@ -628,6 +811,15 @@ def main(argv: list[str] | None = None) -> None:
                 both_actions[arange, seat] = acts
                 both_actions[arange, 1 - seat] = opp_actions
                 plays += int(((acts > 0) & ~restarting).sum())
+                mine = (own_deck < 0) & ~restarting
+                piggies += (int(mine.sum()),
+                            int((mine & (acts > 0) & (acts < spec.first_ability)).sum()),
+                            int((mine & (acts >= spec.first_ability)).sum()))
+                for j in range(len(pilot_paths)):
+                    theirs = (pid == j) & ~restarting
+                    pilot_acts[j] += (int(theirs.sum()), int((theirs & (opp_actions > 0)
+                                                              & (opp_actions < spec.first_ability)
+                                                              ).sum()))
                 v.actions[:] = both_actions
                 v.step()
 
@@ -643,6 +835,7 @@ def main(argv: list[str] | None = None) -> None:
                 # Battles restarted by this step start the game drawn for them.
                 for i in np.flatnonzero(restarting):
                     seat[i], deck[i], pilot[i], weight[i], own_deck[i], kind[i] = pending.pop(i)
+                    pid[i] = pilot_index(pilot[i], kind[i])
                 for seats in (seats_own, seats_shadow, seats_opp):  # their next row starts a game
                     seats.restart(np.flatnonzero(restarting))
                 restarting[:] = False
@@ -653,13 +846,17 @@ def main(argv: list[str] | None = None) -> None:
                             else 0.5 if winner == s.winner_draw else None
                         if score is not None:
                             if kind[i] == LEAGUE:
-                                league.record(int(deck[i]), score)
+                                leagues[pilot[i]].record(int(deck[i]), score)
                                 finished.append((score, int(deck[i]), weight[i],
-                                                 int(v.infos[i, s.info["tick"]])))
-                            elif kind[i] == MIRROR:
-                                mirror_scores.append(score)
+                                                 int(v.infos[i, s.info["tick"]]), int(pid[i])))
                             else:
-                                self_play.append((score, bool(own_deck[i] < 0)))
+                                record = snapshot_record.setdefault(pilot[i], [0.0, 0])
+                                record[0] += score
+                                record[1] += 1
+                                if kind[i] == MIRROR:
+                                    mirror_scores.append(score)
+                                else:
+                                    self_play.append((score, bool(own_deck[i] < 0)))
                     nxt = draw(i)
                     (d0, s0), (d1, s1) = decks_for(i, nxt[0], nxt[1], nxt[4])
                     v.set_decks(i, d0, d1, s0, s1)
@@ -795,12 +992,26 @@ def main(argv: list[str] | None = None) -> None:
                 "self_play_score": float(np.mean([x for x, _ in self_play])) if self_play else None,
                 "game_seconds": float(np.mean([f[3] for f in finished]) / 20) if finished else None,
                 "plays_per_minute": plays / max(1, int(live.sum())) * 240,
+                "piggies_plays_per_minute": piggies[1] / max(1, piggies[0]) * 240,
+                "piggies_abilities_per_minute": piggies[2] / max(1, piggies[0]) * 240,
                 "explained_variance": ev, "result_sign_acc": win_sign, "result_mse": win_mse,
                 "kl_coef": used_kl_coef, "warmup": warm,
                 "rollout_s": round(rollout_s, 1), "update_s": round(update_s, 1), **stats,
             }
+            if len(pilot_paths) > 1:
+                row["by_pilot"] = {}
+                for j, (_, _, name) in enumerate(league_pilots):
+                    theirs = [f[0] for f in finished if f[4] == j]
+                    row["by_pilot"][name] = {
+                        "games": len(theirs),
+                        "score": float(np.mean(theirs)) if theirs else None,
+                        "plays_per_minute": pilot_acts[j, 1] / max(1, pilot_acts[j, 0]) * 240}
             log.write(json.dumps(row) + "\n")
             log.flush()
+            if tb:
+                for tag, val in tensorboard_scalars(row).items():
+                    tb.add_scalar(tag, val, it)
+                tb.flush()
             fmt = lambda x, f="{:.3f}": "-" if x is None else f.format(x)
             print(f"iter {it}: {len(finished)} games, score {fmt(row['score'])} "
                   f"(by frequency {fmt(row['score_by_frequency'])}), mirror "
@@ -814,6 +1025,10 @@ def main(argv: list[str] | None = None) -> None:
                      f"; policy: kl_ref {stats['kl_ref']:.4f} (weight {used_kl_coef:.3g}), "
                      f"approx_kl {stats['approx_kl']:.4f}, clip {stats['clip_frac']:.3f}, "
                      f"entropy {stats['entropy']:.3f}")
+                  + f"; Piggies abilities/min {row['piggies_abilities_per_minute']:.2f}"
+                  + "".join(f"; vs {name} {fmt(x['score'])} of {x['games']} "
+                            f"(it plays {x['plays_per_minute']:.1f}/min)"
+                            for name, x in row.get("by_pilot", {}).items())
                   + f" [{rollout_s:.0f}+{update_s:.0f} s, {row['minutes']} min]", flush=True)
 
             state = {"model": net.state_dict(), "description": net.describe(), "step": it,
@@ -821,17 +1036,27 @@ def main(argv: list[str] | None = None) -> None:
                      "critic": critic_net.state_dict(), "critic_optimizer": critic_opt.state_dict(),
                      "kl_coef": kl_coef, "best_eval": best_eval, "best_mark": best_mark,
                      "stale": stale, "elapsed_s": time.time() - t_start,
-                     "league": league.state_dict(), "iteration": it, "reference": reference_path,
-                     "args": vars(args)}
+                     "league": league.state_dict(),
+                     "leagues": [[path, leagues[path].state_dict()] for path in pilot_paths],
+                     "snapshot_record": snapshot_record,
+                     "iteration": it, "reference": reference_path, "args": vars(args)}
             torch.save(state, out_dir / "last.pt")
             if (it + 1) % args.snapshot_every == 0:
                 snap = out_dir / "pool" / f"iter_{it + 1:05d}.pt"
                 torch.save({k2: state[k2] for k2 in ("model", "description", "step", "metadata")},
                            snap)
                 pool.append(str(snap))
-                hard = ", ".join(f"{'/'.join(d.cards[:2])} {rate:.0%}"
-                                 for d, rate, _ in league.hardest(5))
-                print(f"  snapshot {snap.name}; hardest matchups drawn more: {hard}", flush=True)
+                choose_snapshots()
+                for path, _, name in league_pilots:
+                    hard = ", ".join(f"{'/'.join(d.cards[:2])} {rate:.0%}"
+                                     for d, rate, _ in leagues[path].hardest(5))
+                    print(f"  snapshot {snap.name}; hardest matchups drawn more"
+                          + (f" against {name}" if len(league_pilots) > 1 else "")
+                          + f": {hard}", flush=True)
+                if args.snapshot_history == "pfsp":
+                    chosen = ", ".join(f"{Path(c).stem} {snapshot_record.get(c, (0, 0))[1]} games"
+                                       for c in snapshot_choice[0])
+                    print(f"  self-play draws on: {chosen}", flush=True)
                 if evaluator and not warm and (it + 1) % args.eval_every == 0:
                     score = run_eval(snap.name, str(snap), it)
                     if score > best_eval:
@@ -855,6 +1080,8 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         log.close()
         evals.close()
+        if tb:
+            tb.close()
         v.close()
     print(f"done; checkpoints in {out_dir}")
 

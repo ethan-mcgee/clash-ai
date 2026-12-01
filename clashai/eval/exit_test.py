@@ -11,6 +11,9 @@ temperature sweep for every model), on seeds no training or model choice has use
 3. candidate vs the held-out meta decks, piloted by the training pilot (PPO's reference)
 4. baseline, the same
 5. the mirror: candidate's Piggies EQ against baseline's Piggies EQ
+6. and 7. with ``--strong-pilot``: candidate and baseline vs the held-out decks, piloted by a
+   strong network neither trained against (added when the held-out pilot became too weak to
+   separate strong candidates: ppo5 beats it 93%)
 
 Checks, decided before the results:
 
@@ -20,6 +23,8 @@ Checks, decided before the results:
 - **D** (pass needed): behaviour near human play. The candidate's median game is inside the human
   10th-90th percentile range on each measure (:mod:`clashai.eval.behaviour`), and each of the
   deck's cards is played at between half and twice its human share
+- **S** (reported, with ``--strong-pilot``): 6 minus 7, paired game by game, against the strong
+  pilot
 
 Writes a Markdown report and the numbers as JSON under ``<data>/runs/exit``.
 """
@@ -89,6 +94,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="a pilot the candidate never trained against")
     p.add_argument("--training-pilot", type=Path,
                    help="default: the candidate run's reference (its --init)")
+    p.add_argument("--strong-pilot", type=Path,
+                   help="a strong pilot neither model trained against, for check S")
     p.add_argument("--card-temperature", type=float, default=0.7)
     p.add_argument("--tile-temperature", type=float, default=0.3)
     p.add_argument("--seeds", type=int, default=50, help="per held-out deck; 2 games each")
@@ -113,6 +120,10 @@ def main(argv: list[str] | None = None) -> None:
     held_pilot, train_pilot = policy(args.held_out_pilot), policy(trainer)
     if held_pilot is train_pilot:
         raise SystemExit("the held-out pilot is the training pilot: pass another --held-out-pilot")
+    strong = policy(args.strong_pilot) if args.strong_pilot else None
+    if strong is not None and strong in (held_pilot, train_pilot, cand, base):
+        raise SystemExit("the strong pilot must be a network apart from the held-out pilot, the "
+                         "training pilot and the two models tested")
     decks = deck_set("exit")
     seeds = list(range(args.first_seed, args.first_seed + args.seeds))
     mirror_seeds = list(range(args.first_seed, args.first_seed + args.mirror_seeds))
@@ -126,6 +137,10 @@ def main(argv: list[str] | None = None) -> None:
             ("training_candidate", cand, train_pilot, decks, seeds, False),
             ("training_baseline", base, train_pilot, decks, seeds, False),
             ("mirror", cand, base, {"piggies_eq": PIGGIES_EQ}, mirror_seeds, False)]
+    if strong is not None:
+        print(f"  strong pilot {strong.name}", flush=True)
+        plan += [("strong_candidate", cand, strong, decks, seeds, False),
+                 ("strong_baseline", base, strong, decks, seeds, False)]
     for label, a, b, ds, ss, record_behaviour in plan:
         t = time.time()
         r = run_scorecard(a, b, ds, ss, threads=args.threads, behaviour=record_behaviour,
@@ -140,6 +155,7 @@ def main(argv: list[str] | None = None) -> None:
 
     a_mean, a_low, a_high, a_n = diff("heldout_candidate", "heldout_baseline")
     b_mean, b_low, b_high, b_n = diff("training_candidate", "training_baseline")
+    s_result = diff("strong_candidate", "strong_baseline") if strong is not None else None
     mirror = [g["score"] for gs in results["mirror"]["games"].values() for g in gs
               if g["score"] is not None]
     c_low, c_high = wilson(sum(mirror), len(mirror))
@@ -181,22 +197,23 @@ def main(argv: list[str] | None = None) -> None:
         (f"| C. Mirror: candidate's score against baseline | {c_score:.1%} ({c_low:.1%} to "
         f"{c_high:.1%}), {len(mirror)} games | {yes(c_ok)} |"),
         f"| D. Behaviour near human play | see below | {yes(d_ok)} |",
-        "",
-        "## Scores",
-        "",
-        ("| deck | candidate, held-out pilot | baseline, held-out pilot | candidate, training pilot "
-        "| baseline, training pilot |"),
-        "|---|---:|---:|---:|---:|",
     ]
+    columns = ["heldout_candidate", "heldout_baseline", "training_candidate", "training_baseline"]
+    heads = ("| deck | candidate, held-out pilot | baseline, held-out pilot | candidate, training "
+             "pilot | baseline, training pilot |")
+    if s_result is not None:
+        s_mean, s_low, s_high, s_n = s_result
+        lines.append(f"| S. Held-out decks, strong pilot ({strong.name}): candidate minus baseline "
+                     f"| {pts(s_mean, s_low, s_high)}, {s_n} pairs | reported |")
+        columns += ["strong_candidate", "strong_baseline"]
+        heads += " candidate, strong pilot | baseline, strong pilot |"
+    lines += ["", "## Scores", "", heads, "|---|" + "---:|" * len(columns)]
     for name, d in decks.items():
-        row = [results[k]["by_deck"][name] for k in ("heldout_candidate", "heldout_baseline",
-                                                      "training_candidate", "training_baseline")]
+        row = [results[k]["by_deck"][name] for k in columns]
         lines.append(f"| {name} ({', '.join(d.cards[:3])}...) | "
                      + " | ".join(f"{x:.0%}" for x in row) + " |")
     lines.append("| **all** | " + " | ".join(
-        f"**{results[k]['score']:.1%}**" for k in ("heldout_candidate", "heldout_baseline",
-                                                    "training_candidate", "training_baseline"))
-        + " |")
+        f"**{results[k]['score']:.1%}**" for k in columns) + " |")
     lines += ["", (f"## Behaviour (candidate against the held-out pilot; humans: {human['games']} "
               f"Piggies EQ games)"), "", *d_lines, "",
               "Baseline medians for comparison: " + ", ".join(
@@ -211,6 +228,7 @@ def main(argv: list[str] | None = None) -> None:
         json.dump({"args": {k: str(v) for k, v in vars(args).items()}, "passed": passed,
                    "A": [a_mean, a_low, a_high, a_n], "B": [b_mean, b_low, b_high, b_n],
                    "C": [c_score, c_low, c_high, len(mirror)], "D": d_ok,
+                   **({"S": list(s_result)} if s_result is not None else {}),
                    "human": human, "candidate_behaviour": bot, "baseline_behaviour": base_bot,
                    "scorecards": {k: str(r["path"]) for k, r in results.items()}}, f, indent=1)
     print("\n".join(lines))
