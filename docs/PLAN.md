@@ -194,6 +194,17 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
     | D fails | Rejected, whatever its strength |
     | A fails, D passes, S clearly above 0 | Not a pass under today's rule; discuss making S the required check |
     | A and S both flat or negative | No gain. The next run is the control: the re-anchor alone, then one change at a time |
+- **ppo7** (planned 2026-11-30, from the research in `docs/RESEARCH.md`, "Ideas from outside Clash Royale"):
+  - **Why:** PPO isn't the limit; the human-likeness penalty is. Updates are tiny (approximate KL 0.001, under 1% clipped), and every run stalls once its drift reaches the target. The penalty is also blunt: one sampled number per decision.
+  - **A smarter human limit:**
+    - the exact divergence to the reference, split into timing and card choice (*type*) and placement (*tile*), each with its own target (`--kl-exact`);
+    - limits on the behaviours the exit test checks (plays, abilities, full elixir, first play) and on each card's rate, each held inside the human 10th–90th percentile band by a proportional-integral controller (`--behaviour-limits`). With these, the type target can loosen; the tile target stays, since nothing measures placement;
+    - an imitation loss on human replays during PPO (`--bc-coef`).
+  - **The critic sees the opponent's hand, next card and elixir** during training (`--critic-hidden`), as a correction on top of the plain critic; if it isn't at least as good after the warm-up, the run falls back to the plain one. The playing model never sees them.
+  - **An exploiter** (`--exploit`): a 6-hour run with no human limit, trained only to beat the current model. It joins ppo7's pilots at 20%, and the same 6-hour exploiter against ppo7's best measures how exploitable it is, a measure that can't hit a ceiling.
+  - **Order:** ppo6's exit test, then `exploit6` against the model that passed, then ppo7 (starting from it, pilots: it 40%, `exploit6` 20%, ppo3 20%, generalist-v3 20%), then `exploit7`.
+  - **One run with everything** (the user's choice): it can't say which mechanism helped; each logs its own numbers.
+  - **Decision rule, fixed before the run:** as ppo6's, plus `exploit7` winning less than `exploit6` reported as "harder to exploit"; if A and S are flat or negative, the next step is one mechanism at a time.
 
 **M3b. generalist-v3: a recurrent model** (the choices and why: `docs/MODEL-IDEAS.md`)
 - Built in five stacked PRs:
@@ -225,6 +236,7 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
 
 **M4. Search**
 - Exit: measured win-rate gain and decision latency.
+- Deferred (2026-11-30): decided after ppo7. If built, the human-regularised form: only when the model has chosen to play, its own top card-and-tile choices are tried in forked battles with both sides playing, opponent hands dealt from the belief head, and chosen by value blended with the policy's probability (piKL). crforge's cheap lookahead, where both sides wait, ignores the opponent's reply.
 
 **M5. Ablations, demo and write-up**
 - Remove one idea at a time: lost-game data, hand belief, matchup weighting, KL anchor, search.
