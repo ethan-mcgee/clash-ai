@@ -21,6 +21,12 @@ from a random seat in ``--envs`` battles at once. Every game draws its opponent:
   are an opponent that keeps improving across the metagame (FirstLight_CR's General agent trained
   on about half self-play). These games stay out of the league's matchup counts.
 
+With ``--extra-deck NAME[:SHARE]`` (a deck of :data:`clashai.decks.EXTRA_DECKS`), that share of
+the league's games (default 0.2) is instead against the named deck, piloted as the league's decks
+are. Its games stay out of the league's matchup counts and of the iteration's league score, and
+are logged on their own; the in-run scorecard reports it beside the reference decks, not in the
+score.
+
 The snapshots are the last ``--pool``, drawn evenly, or with ``--snapshot-history pfsp``, ``--pool``
 drawn from the start and every snapshot of the run by :func:`pfsp_weight` (most often those the
 learner loses to or is level with), redrawn each time a snapshot is added, so it keeps beating its
@@ -77,7 +83,7 @@ import numpy as np
 import torch
 
 from .. import paths
-from ..decks import PIGGIES_EQ
+from ..decks import EXTRA_DECKS, PIGGIES_EQ, is_held_out
 from ..model.grouped import encode_groups, seat_groups
 from ..model.policy import load_net
 from ..model.spec import unpack_masks
@@ -258,6 +264,29 @@ def draw_without_replacement(rng: np.random.Generator, weights: np.ndarray, k: i
     return rng.choice(len(weights), k, replace=False, p=weights / weights.sum())
 
 
+def parse_extra_decks(specs: list[str]) -> list[tuple[str, float]]:
+    """``--extra-deck``'s ``NAME[:SHARE]`` as ``[(name, share of the league's games)]``: each a
+    deck of EXTRA_DECKS, none held out, the shares adding up to at most 1."""
+    out = []
+    for spec_text in specs:
+        name, _, share = spec_text.partition(":")
+        if name not in EXTRA_DECKS:
+            raise SystemExit(f"--extra-deck: no deck {name!r} in clashai.decks.EXTRA_DECKS "
+                             f"({', '.join(EXTRA_DECKS)})")
+        if is_held_out(EXTRA_DECKS[name]):
+            raise SystemExit(f"--extra-deck: {name} is a held-out deck; training on it would "
+                             "spoil the exit test")
+        w = float(share) if share else 0.2
+        if not 0 < w <= 1:
+            raise SystemExit(f"--extra-deck: {name}'s share {w} is not in (0, 1]")
+        if any(name == n for n, _ in out):
+            raise SystemExit(f"--extra-deck names {name} twice")
+        out.append((name, w))
+    if sum(w for _, w in out) > 1:
+        raise SystemExit("--extra-deck: the shares add up to more than 1")
+    return out
+
+
 TB_SECTIONS = {
     "score": ("score", "score_by_frequency", "games", "mirror_score", "mirror_games",
               "self_play_score", "self_play_games", "self_play_piggies_games", "game_seconds"),
@@ -279,8 +308,8 @@ def tensorboard_scalars(row: dict) -> dict[str, float]:
     section = {key: sec for sec, keys in TB_SECTIONS.items() for key in keys}
     out = {}
     for key, val in row.items():
-        if key in ("by_pilot", "limits"):
-            prefix = "pilot" if key == "by_pilot" else "limits"
+        if key in ("by_pilot", "limits", "extra"):
+            prefix = {"by_pilot": "pilot", "limits": "limits", "extra": "extra"}[key]
             for name, x in val.items():
                 out.update({f"{prefix}/{name.replace(':', '_')}/{k}": float(v)
                             for k, v in x.items()
@@ -323,7 +352,7 @@ class Evaluator:
     and the score is the checkpoint's."""
 
     def __init__(self, pilots: list[tuple[str, float, str]], seeds: int, threads: int | None,
-                 exploit: bool = False):
+                 exploit: bool = False, extra: tuple[str, ...] = ()):
         from ..model.policy import NetPolicy
 
         self.opponents = [(NetPolicy(path, name=name), weight, name)
@@ -331,6 +360,7 @@ class Evaluator:
         self.seeds = list(range(EVAL_SEEDS[0], EVAL_SEEDS[0] + seeds))
         self.threads = threads
         self.exploit = exploit
+        self.extra = extra  # EXTRA_DECKS names, scored on their own beside the reference decks
 
     def __call__(self, checkpoint: str) -> dict:
         from ..decks import REFERENCE_DECKS
@@ -342,7 +372,11 @@ class Evaluator:
         matches = [(Side(policy, d), Side(opponent, PIGGIES_EQ)) if self.exploit
                    else (Side(policy, PIGGIES_EQ), Side(opponent, d))
                    for opponent, _, _ in self.opponents for d in REFERENCE_DECKS.values()]
+        n_ref = len(matches)
+        matches += [(Side(policy, PIGGIES_EQ), Side(opponent, EXTRA_DECKS[name]))
+                    for opponent, _, _ in self.opponents for name in self.extra]
         played = play_matches(matches, self.seeds, threads=self.threads)
+        extra_played, played = played[n_ref:], played[:n_ref]
         total = sum(weight for _, weight, _ in self.opponents)
         by_pilot, by_deck = {}, dict.fromkeys(REFERENCE_DECKS, 0.0)
         for j, (_, weight, name) in enumerate(self.opponents):
@@ -355,8 +389,13 @@ class Evaluator:
         del policy
         torch.cuda.empty_cache()
         score = sum(weight / total * by_pilot[name] for _, weight, name in self.opponents)
+        extra = {}
+        for k, name in enumerate(self.extra):  # weighted by pilot, as the score is
+            extra[name] = float(sum(
+                weight / total * np.mean([g.score for g in extra_played[j * len(self.extra) + k]])
+                for j, (_, weight, _) in enumerate(self.opponents)))
         return {"score": float(score), "by_deck": by_deck, "by_pilot": by_pilot,
-                "games": len(matches) * 2 * len(self.seeds)}
+                "games": n_ref * 2 * len(self.seeds), **({"extra": extra} if extra else {})}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -371,6 +410,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="the networks that pilot the league's decks, each drawn by its weight "
                         "(default: the reference alone); each keeps its own record of the decks "
                         "the learner loses to")
+    p.add_argument("--extra-deck", nargs="+", metavar="NAME[:SHARE]", default=[],
+                   help="decks of clashai.decks.EXTRA_DECKS to train against on purpose, each in "
+                        "its share of the league's games (default 0.2), piloted as the league's "
+                        "decks are; scored on their own")
     p.add_argument("--snapshot-history", choices=("recent", "pfsp"), default="recent",
                    help="the snapshots mirror and self-play games draw on: the last --pool, "
                         "evenly (recent), or --pool drawn from the start and every snapshot, "
@@ -471,6 +514,9 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit("--exploit trains without any human limit: give --kl-coef 0 "
                              "--kl-target 0, and no --kl-exact, --behaviour-limits or --bc-coef")
         args.reference = args.exploit
+    args.extras = parse_extra_decks(args.extra_deck)
+    if args.extras and args.exploit:
+        raise SystemExit("--extra-deck trains the Piggies EQ seat against a deck: not with --exploit")
 
     keep_awake()  # a run of hours; Windows would otherwise sleep under it
     out_dir = paths.runs_dir() / "ppo" / args.name
@@ -600,7 +646,14 @@ def main(argv: list[str] | None = None) -> None:
     slot_evo = s.slot_evolution
     piggies_slots = PIGGIES_EQ.slots(slot_evo)
     evaluator = Evaluator(league_pilots, args.eval_seeds, args.threads,
-                          exploit=bool(args.exploit)) if args.eval_seeds else None
+                          exploit=bool(args.exploit),
+                          extra=tuple(name for name, _ in args.extras)) if args.eval_seeds else None
+    # --extra-deck: decks past the league's, at index len(decks) + k, drawn in their share of the
+    # league's games.
+    n_rep = len(decks)
+    extra_decks = [EXTRA_DECKS[name] for name, _ in args.extras]
+    extra_p = np.array([w for _, w in args.extras])
+    extra_total = float(extra_p.sum()) if len(extra_p) else 0.0
 
     # Each battle's current game: the learner's seat, its opponent and how it was drawn.
     seat = rng.integers(0, 2, n)
@@ -643,11 +696,17 @@ def main(argv: list[str] | None = None) -> None:
                 int(rng.choice(len(decks), p=replay_freq))
             return seat_i, int(rng.choice(len(decks), p=replay_freq)), snap, 0.0, mine, SELF_PLAY
         j = 0 if len(pilot_paths) == 1 else int(rng.choice(len(pilot_paths), p=pilot_weights))
+        if extra_total and rng.random() < extra_total:  # weight 0: out of the frequency score
+            k = int(rng.choice(len(extra_decks), p=extra_p / extra_total))
+            return seat_i, n_rep + k, pilot_paths[j], 0.0, -1, LEAGUE
         probs = league_probs[j]
         d = int(rng.choice(len(decks), p=probs))
         return seat_i, d, pilot_paths[j], replay_freq[d] / probs[d], -1, LEAGUE
 
     def deck_of(d):
+        if d >= n_rep:
+            extra = extra_decks[d - n_rep]
+            return list(extra.cards), extra.slots(slot_evo)
         return (list(PIGGIES_EQ.cards), piggies_slots) if d < 0 else \
             (list(decks[d].cards), list(decks[d].slots))
 
@@ -853,13 +912,17 @@ def main(argv: list[str] | None = None) -> None:
                 tb.add_scalar(f"scorecard/vs_{name}", x, it + 1)
             for deck, x in r["by_deck"].items():
                 tb.add_scalar(f"scorecard_deck/{deck}", x, it + 1)
+            for deck, x in r.get("extra", {}).items():
+                tb.add_scalar(f"scorecard_extra/{deck}", x, it + 1)
             tb.flush()
         worst = sorted(r["by_deck"].items(), key=lambda kv: kv[1])[:3]
         each = "" if len(r["by_pilot"]) < 2 else " (" + ", ".join(
             f"vs {name} {x:.3f}" for name, x in r["by_pilot"].items()) + ")"
         print(f"  scorecard {label}: {r['score']:.3f}{each} over {r['games']} games "
-              f"(weakest: {', '.join(f'{d} {x:.0%}' for d, x in worst)}) [{time.time() - t:.0f} s]",
-              flush=True)
+              f"(weakest: {', '.join(f'{d} {x:.0%}' for d, x in worst)})"
+              + ("; extra decks, not in the score: " + ", ".join(
+                  f"{d} {x:.0%}" for d, x in r["extra"].items()) if r.get("extra") else "")
+              + f" [{time.time() - t:.0f} s]", flush=True)
         return r["score"]
 
     try:
@@ -871,6 +934,7 @@ def main(argv: list[str] | None = None) -> None:
             league_probs[:] = [leagues[path].probabilities() for path in pilot_paths]
             net.eval()
             finished = []  # (score, deck, weight, ticks, pilot) of the league games
+            extra_scores = [[] for _ in extra_decks]  # --extra-deck's games: each deck's scores
             mirror_scores = []
             self_play = []  # (score, the learner played Piggies EQ) of the self-play games
             plays = 0
@@ -993,7 +1057,9 @@ def main(argv: list[str] | None = None) -> None:
                         score = 1.0 if winner == seat[i] else 0.0 if winner == 1 - seat[i] \
                             else 0.5 if winner == s.winner_draw else None
                         if score is not None:
-                            if kind[i] in (LEAGUE, EXPLOIT):
+                            if kind[i] == LEAGUE and deck[i] >= n_rep:
+                                extra_scores[int(deck[i]) - n_rep].append(score)
+                            elif kind[i] in (LEAGUE, EXPLOIT):
                                 if kind[i] == LEAGUE:
                                     leagues[pilot[i]].record(int(deck[i]), score)
                                 finished.append((score, int(deck[i]), weight[i],
@@ -1268,6 +1334,10 @@ def main(argv: list[str] | None = None) -> None:
                         "games": len(theirs),
                         "score": float(np.mean(theirs)) if theirs else None,
                         "plays_per_minute": pilot_acts[j, 1] / max(1, pilot_acts[j, 0]) * 240}
+            if extra_decks:
+                row["extra"] = {d.name: {"games": len(x),
+                                         "score": float(np.mean(x)) if x else None}
+                                for d, x in zip(extra_decks, extra_scores, strict=True)}
             log.write(json.dumps(row) + "\n")
             log.flush()
             if tb:
@@ -1304,6 +1374,8 @@ def main(argv: list[str] | None = None) -> None:
                   + "".join(f"; vs {name} {fmt(x['score'])} of {x['games']} "
                             f"(it plays {x['plays_per_minute']:.1f}/min)"
                             for name, x in row.get("by_pilot", {}).items())
+                  + "".join(f"; vs {name} (extra deck) {fmt(x['score'])} of {x['games']}"
+                            for name, x in row.get("extra", {}).items())
                   + f" [{rollout_s:.0f}+{update_s:.0f} s, {row['minutes']} min]", flush=True)
 
             state = {"model": net.state_dict(), "description": net.describe(), "step": it,

@@ -17,8 +17,9 @@ Piggies EQ mirror against ppo5's best.
 
 .EXAMPLE
 scripts\play.ps1 -Run ppo6 -MyDeck hog_26
-Your deck from clashai.decks.REFERENCE_DECKS by name, or eight card row names separated by commas
-(with -MySlots, the slot flags: evolution 1, hero 2).
+Your deck from clashai.decks.REFERENCE_DECKS or EXTRA_DECKS by name (mk_hero_balloon: Evo Mega
+Knight, Hero Balloon, Evo Lumberjack...), or eight card row names separated by commas (with
+-MySlots, the slot flags: evolution 1, hero 2).
 #>
 param(
     [string]$Run,
@@ -47,8 +48,8 @@ $Model = (Resolve-Path $Model).Path -replace '\\', '/'
 if ($MyDeck -notmatch ",") {
     # A deck of clashai.decks by name: its cards and slot flags.
     $env:CLASHAI_NO_ENGINE_BUILD = "1"
-    $line = & $python -c "import sys; from clashai.decks import REFERENCE_DECKS as R; d = R.get(sys.argv[1]); print(','.join(d.cards) + ' ' + ','.join(map(str, d.slots(1))) if d else '')" $MyDeck
-    if (-not $line) { throw "no deck $MyDeck in clashai.decks.REFERENCE_DECKS" }
+    $line = & $python -c "import sys; from clashai.decks import REFERENCE_DECKS as R, EXTRA_DECKS as E; d = {**R, **E}.get(sys.argv[1]); print(','.join(d.cards) + ' ' + ','.join(map(str, d.slots(1))) if d else '')" $MyDeck
+    if (-not $line) { throw "no deck $MyDeck in clashai.decks.REFERENCE_DECKS or EXTRA_DECKS" }
     $MyDeck, $MySlots = $line.Trim() -split " "
 }
 
