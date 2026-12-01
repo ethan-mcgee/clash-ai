@@ -6,6 +6,10 @@
 
 package org.crforge.desktop.model;
 
+// Modified for clash-ai: export format 2 (a recurrent model's memory carried between decisions,
+// Memory) and a tile temperature of its own, so the visualizer samples as clash-ai's exit test
+// does.
+
 import ai.onnxruntime.NodeInfo;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OnnxValue;
@@ -52,8 +56,58 @@ import org.crforge.env.Vocabulary;
  */
 public final class ModelPolicy implements AutoCloseable {
 
-  /** The export format this reader reads ({@code crforge.export_format}). */
+  /** The export format of a model without memory ({@code crforge.export_format}). */
   public static final int EXPORT_FORMAT = 1;
+
+  /**
+   * The export format of a recurrent model: one decision of one seat (batch 1), which also takes
+   * the seat's memory from its previous decision ({@code state_h}, {@code state_c} float {@code (1,
+   * width)}; {@code prev_action}, {@code prev_card}, {@code since} int64 {@code (1)}) and gives the
+   * state after this one ({@code state_h_out}, {@code state_c_out}) and the vocabulary ids of the
+   * hand's cards ({@code hand_cards} int64 {@code (1, hand slots)}). See {@link Memory}.
+   */
+  public static final int RECURRENT_FORMAT = 2;
+
+  /**
+   * A recurrent model's memory of one seat in one battle: the core's state and the seat's own
+   * history (clash-ai's {@code clashai.model.memory}). Fresh at a battle's start ({@link
+   * #newMemory}); each decision reads it and leaves it as it stands after that decision.
+   */
+  public static final class Memory {
+    /** {@code prev_action} before a battle's first decision. */
+    static final long NO_ACTION = -1;
+
+    /** {@code since} before the seat's first action. */
+    static final long NEVER = 1_000_000;
+
+    private float[] h;
+    private float[] c;
+    private long prevAction = NO_ACTION;
+    private long prevCard = -1;
+    private long since = NEVER;
+
+    private Memory(int width) {
+      h = new float[width];
+      c = new float[width];
+    }
+
+    /**
+     * Moves the memory past a decision whose outputs were {@code out} and which took {@code
+     * action}, as clash-ai's {@code memory.advance} does: the previous action, the card it played
+     * (from the hand at that decision) and the decisions since the seat last acted.
+     */
+    void advance(Outputs out, int action) {
+      if (out.stateH() == null) {
+        return; // a model without memory
+      }
+      h = out.stateH();
+      c = out.stateC();
+      boolean play = action != Schema.WAIT && !Schema.isAbility(action);
+      prevCard = play ? out.handCards()[(action - 1) / Schema.TILES] : -1;
+      since = action != Schema.WAIT ? 1 : Math.min(since + 1, NEVER);
+      prevAction = action;
+    }
+  }
 
   /** The metadata keys' prefix. */
   static final String PREFIX = "crforge.";
@@ -73,6 +127,9 @@ public final class ModelPolicy implements AutoCloseable {
   private final boolean privileged;
   private final boolean wins;
   private final String source;
+
+  /** The width of a recurrent model's state, 0 for a model without memory. */
+  private final int stateWidth;
 
   /**
    * One decision of the policy for a seat.
@@ -108,13 +165,19 @@ public final class ModelPolicy implements AutoCloseable {
     this.source = source;
     this.properties = Map.copyOf(session.getMetadata().getCustomMetadata());
     String format = properties.get(PREFIX + "export_format");
-    if (!String.valueOf(EXPORT_FORMAT).equals(format)) {
+    boolean recurrent = String.valueOf(RECURRENT_FORMAT).equals(format);
+    if (!recurrent && !String.valueOf(EXPORT_FORMAT).equals(format)) {
       throw new IllegalArgumentException(
           source
               + " is "
               + (format == null
                   ? "not a model exported for crforge (its metadata names no export format)"
-                  : "of export format " + format + ", this visualizer reads " + EXPORT_FORMAT));
+                  : "of export format "
+                      + format
+                      + ", this visualizer reads "
+                      + EXPORT_FORMAT
+                      + " and "
+                      + RECURRENT_FORMAT));
     }
     String text = properties.get(PREFIX + "metadata");
     if (text == null) {
@@ -141,6 +204,37 @@ public final class ModelPolicy implements AutoCloseable {
     this.wins = outputs.containsKey("win_logit");
     checkShape(outputs, "first_logp", 1 + Schema.HAND_SLOTS + Schema.ABILITY_SLOTS);
     checkShape(outputs, "tile_logp", Schema.HAND_SLOTS, Schema.TILES);
+    if (recurrent) {
+      for (String name : List.of("state_h", "state_c", "prev_action", "prev_card", "since")) {
+        if (!inputs.containsKey(name)) {
+          throw new IllegalArgumentException(source + " takes no input " + name);
+        }
+      }
+      for (String name : List.of("state_h_out", "state_c_out", "hand_cards")) {
+        if (!outputs.containsKey(name)) {
+          throw new IllegalArgumentException(source + " gives no output " + name);
+        }
+      }
+      if (!(inputs.get("state_h").getInfo() instanceof TensorInfo state)
+          || state.getShape().length != 2
+          || state.getShape()[1] < 1) {
+        throw new IllegalArgumentException(source + "'s state_h is not (1, width)");
+      }
+      this.stateWidth = (int) state.getShape()[1];
+      checkShape(outputs, "hand_cards", Schema.HAND_SLOTS);
+    } else {
+      this.stateWidth = 0;
+    }
+  }
+
+  /** Whether the model carries a memory from one decision of a seat to the next. */
+  public boolean recurrent() {
+    return stateWidth > 0;
+  }
+
+  /** A fresh memory for one seat at the start of a battle, or null for a model without memory. */
+  public Memory newMemory() {
+    return recurrent() ? new Memory(stateWidth) : null;
   }
 
   /**
@@ -347,7 +441,59 @@ public final class ModelPolicy implements AutoCloseable {
       Random random,
       double temperature,
       TemperatureMode mode) {
+    return decide(observation, mask, otherHeader, random, temperature, mode, temperature, null);
+  }
+
+  /**
+   * As {@link #decide(int[], byte[], int[], Random, double, TemperatureMode)}, the tile drawn at a
+   * temperature of its own, and a recurrent model's memory of the seat read and advanced.
+   *
+   * @param tileTemperature the tile's temperature, in place of {@code temperature} for the tile
+   * @param memory the seat's memory ({@link #newMemory}), advanced past this decision; null for a
+   *     model without memory
+   * @throws IllegalArgumentException for a recurrent model without a memory
+   */
+  public Decision decide(
+      int[] observation,
+      byte[] mask,
+      int[] otherHeader,
+      Random random,
+      double temperature,
+      TemperatureMode mode,
+      double tileTemperature,
+      Memory memory) {
     checkTemperature(temperature);
+    checkTemperature(tileTemperature);
+    Outputs out = run(observation, mask, otherHeader, memory);
+    int action = pick(out.first(), out.tiles(), mask, random, temperature, mode, tileTemperature);
+    if (memory != null) {
+      memory.advance(out, action);
+    }
+    return new Decision(out.first(), out.tiles(), out.value(), out.winLogit(), action);
+  }
+
+  /**
+   * What the graph gives for one decision of a seat: {@link Decision}'s outputs and, for a
+   * recurrent model, the state after the decision and the hand's card ids (null otherwise).
+   */
+  record Outputs(
+      float[] first,
+      float[][] tiles,
+      float value,
+      float winLogit,
+      float[] stateH,
+      float[] stateC,
+      long[] handCards) {}
+
+  /**
+   * Runs the graph on one seat's observation and mask, and a recurrent model's memory of the seat,
+   * which it leaves as it was ({@link Memory#advance} moves it past the decision).
+   */
+  Outputs run(int[] observation, byte[] mask, int[] otherHeader, Memory memory) {
+    if (recurrent() && memory == null) {
+      throw new IllegalArgumentException(
+          source + " is a recurrent model: each seat needs its memory (newMemory)");
+    }
     if (observation.length != Schema.SEAT_INTS || mask.length != Schema.ACTIONS) {
       throw new IllegalArgumentException(
           "an observation is "
@@ -379,13 +525,30 @@ public final class ModelPolicy implements AutoCloseable {
                 IntBuffer.wrap(Arrays.copyOf(header, Schema.HEADER_INTS)),
                 new long[] {1, Schema.HEADER_INTS}));
       }
+      if (recurrent()) {
+        feed.put("state_h", OnnxTensor.createTensor(environment, new float[][] {memory.h}));
+        feed.put("state_c", OnnxTensor.createTensor(environment, new float[][] {memory.c}));
+        feed.put(
+            "prev_action", OnnxTensor.createTensor(environment, new long[] {memory.prevAction}));
+        feed.put("prev_card", OnnxTensor.createTensor(environment, new long[] {memory.prevCard}));
+        feed.put("since", OnnxTensor.createTensor(environment, new long[] {memory.since}));
+      }
       try (OrtSession.Result result = session.run(feed)) {
         float[] first = ((float[][]) value(result, "first_logp"))[0];
         float[][] tiles = ((float[][][]) value(result, "tile_logp"))[0];
         float value = ((float[]) value(result, "value"))[0];
         float win = wins ? ((float[]) value(result, "win_logit"))[0] : Float.NaN;
-        int action = pick(first, tiles, mask, random, temperature, mode);
-        return new Decision(first, tiles, value, win, action);
+        if (!recurrent()) {
+          return new Outputs(first, tiles, value, win, null, null, null);
+        }
+        return new Outputs(
+            first,
+            tiles,
+            value,
+            win,
+            ((float[][]) value(result, "state_h_out"))[0],
+            ((float[][]) value(result, "state_c_out"))[0],
+            ((long[][]) value(result, "hand_cards"))[0]);
       }
     } catch (OrtException e) {
       throw new IllegalStateException(source + " failed to run: " + e.getMessage(), e);
@@ -420,6 +583,21 @@ public final class ModelPolicy implements AutoCloseable {
       Random random,
       double temperature,
       TemperatureMode mode) {
+    return pick(first, tiles, mask, random, temperature, mode, temperature);
+  }
+
+  /**
+   * As {@link #pick(float[], float[][], byte[], Random, double, TemperatureMode)}, the tile drawn
+   * at {@code tileTemperature} instead.
+   */
+  static int pick(
+      float[] first,
+      float[][] tiles,
+      byte[] mask,
+      Random random,
+      double temperature,
+      TemperatureMode mode,
+      double tileTemperature) {
     boolean tempered = random != null && temperature != 1.0;
     boolean drawFirst = !(temperature == 0.0 && mode == TemperatureMode.ALL);
     int choice =
@@ -430,10 +608,11 @@ public final class ModelPolicy implements AutoCloseable {
       action = Schema.WAIT;
     } else if (choice <= Schema.HAND_SLOTS) {
       float[] slot = tiles[choice - 1];
+      boolean tileTempered = random != null && tileTemperature != 1.0;
       int tile =
           choose(
-              tempered ? atTemperature(slot, temperature, TemperatureMode.ALL) : slot,
-              temperature == 0.0 ? null : random);
+              tileTempered ? atTemperature(slot, tileTemperature, TemperatureMode.ALL) : slot,
+              tileTemperature == 0.0 ? null : random);
       action = 1 + (choice - 1) * Schema.TILES + tile;
     } else {
       action = Schema.FIRST_ABILITY + (choice - 1 - Schema.HAND_SLOTS);

@@ -92,8 +92,14 @@ tasks.register<JavaExec>("uiSmoke") {
 // An exported model to play a whole battle against in the desktop tests
 // (-Pcrforge.modelFile=<file.onnx>, ModelOpponentTest); a trained model is never part of this
 // repository, so the test is skipped without one.
+// Modified for clash-ai: -Pcrforge.modelDecisions=<file>, a recurrent model's decisions recorded
+// in PyTorch (clash-ai's `clashai.export.onnx --check-battle --decisions-out`), which
+// ModelPolicyTest steps the exported model through with its memory carried as in play.
 tasks.test {
     (findProperty("crforge.modelFile") as String?)?.let { systemProperty("crforge.modelFile", it) }
+    (findProperty("crforge.modelDecisions") as String?)?.let {
+        systemProperty("crforge.modelDecisions", it)
+    }
 }
 
 // The example replay the repository ships (ExampleReplay): a battle the battle core plays with a

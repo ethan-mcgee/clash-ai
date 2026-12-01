@@ -99,20 +99,22 @@ cd third_party\crforge\python
 
 ## Exporting a model and playing against it
 
-`python -m clashai.export.onnx --checkpoint <run>\best.pt --verify <rows folder> --bench` writes `D:\ml-data\clash-ai
-uns\onnx\<run>.onnx` in crforge's model format (export format 1; see `clashai/export/onnx.py`): inputs `observations` and `masks` exactly as the environment writes them, outputs `first_logp`, `tile_logp` and `value`, and metadata naming the schema, vocabulary, deck and levels. `--verify` compares ONNX Runtime with PyTorch on real rows; `--bench` times both. Checkpoints from before 2026-11-24 need `--metadata <rows folder>\metadata.json`.
+`python -m clashai.export.onnx --checkpoint <run>\best.pt --verify <rows folder> --bench` writes `D:\ml-data\clash-ai\runs\onnx\<run>.onnx` in crforge's model format (export format 1; see `clashai/export/onnx.py`): inputs `observations` and `masks` exactly as the environment writes them, outputs `first_logp`, `tile_logp` and `value`, and metadata naming the schema, vocabulary, deck and levels. `--verify` compares ONNX Runtime with PyTorch on real rows; `--bench` times both. Checkpoints from before 2026-11-24 need `--metadata <rows folder>\metadata.json`.
 
 - ONNX Runtime must be `onnxruntime-gpu==1.24.4`. Newer builds are built for CUDA 13; with PyTorch's CUDA 12.4 libraries they fall back to the CPU silently. `clashai.export.onnx.session` refuses that fallback.
 - First export, the 600-step trial (2026-11-24): ONNX Runtime matched PyTorch to 4e-6 on the CPU and 5e-3 on the GPU over 512 real rows, with the same most likely choice on every row. crforge's `ModelOpponentTest` (6 tests) passed, playing a whole battle: 1,200 decisions, 76 plays, 0 refused, 18.6 ms a decision on the CPU with the battle.
+- **Recurrent models** (generalist-v3 and every PPO model from ppo3 on) export in format 2: one decision of one seat, with the seat's memory in (`state_h`, `state_c`, `prev_action`, `prev_card`, `since`) and out (`state_h_out`, `state_c_out`, and `hand_cards`, from which the caller advances its history). Our visualizer change carries that memory from one decision to the next (`docs/CRFORGE.md`). `--check-battle` plays a Piggies EQ mirror in PyTorch and steps the graph through all of it; `--decisions-out <file>` also writes one seat's decisions for crforge's `ModelPolicyTest` (`-Pcrforge.modelDecisions=<file>` with `-Pcrforge.modelFile`).
+  - ppo5 (2026-11-30): 4,208 decisions over 2 battles, largest first-choice difference 1.4e-5, same most likely choice on every one. Java, carrying the memory itself: 864 decisions, 8.6e-6. A headless battle: 737 decisions, 31 plays, 0 refused, 20 ms a decision.
 - Inference speed at batch 1,024 is about 4,300 observations a second through ONNX Runtime fp32 and 6,500 through PyTorch bf16. Half of that time is the tile head run for all four hand slots, which this format asks for. Self-play only needs the played slot's tiles (1.7 ms for 64 rows instead of 90 ms) and batches grouped by unit count (46 ms instead of 78), roughly 3 to 4 times faster.
 
-Play against it in crforge's visualizer, from `third_party\crforge` (`JAVA_HOME` set to JDK 21):
+Play against it in crforge's visualizer:
 
 ```powershell
-.\gradlew.bat --no-daemon :desktop:run "-Pcrforge.dataVersion=16.635.8" "-Pcrforge.assetSource=cdn" "-Pcrforge.cache=D:/ml-data/clash-ai/crforge-cache" "--args=--model D:/ml-data/clash-ai/runs/onnx/<run>.onnx --model-sample"
+scripts\play.ps1 -Run <run>                    # Piggies EQ mirror
+scripts\play.ps1 -Run <run> -MyDeck hog_26     # your deck: a clashai.decks name, or 8 card row names (-MySlots)
 ```
 
-`--model-sample` draws the model's moves from its probabilities. Without it the model takes its most likely move, which is nearly always a wait. A headless check of a model file: `.\gradlew.bat --no-daemon :desktop:test --tests "*ModelOpponentTest*" "-Pcrforge.modelFile=<file.onnx>"` with the same properties.
+You play the bottom (blue) side. The model samples as the exit test does: card 0.7 with its chance to play at all kept (`--model-temperature 0.7 --model-temperature-mode inner`), tile 0.3 (`--model-tile-temperature 0.3`, our addition). `R` starts the next battle, `J` shows the model's odds and value, `K` its tile heatmap. `-DryRun` prints the Gradle command. Gradle must run on JDK 21 (`JAVA_HOME`; the script sets it): on JDK 25 crforge's Spotless step fails. A headless check of a model file: `.\gradlew.bat --no-daemon :desktop:test --tests "*ModelOpponentTest*" "-Pcrforge.modelFile=<file.onnx>"` with the same properties.
 
 ## Linux (WSL)
 

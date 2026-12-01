@@ -6,6 +6,8 @@
 
 package org.crforge.desktop.model;
 
+// Modified for clash-ai: --model-tile-temperature, the tile's own temperature.
+
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -44,6 +46,9 @@ import org.crforge.env.Schema;
  *       kept as the policy gives it ({@link TemperatureMode}). A model's most likely first choice
  *       is nearly always the wait, so a low temperature on it makes the model play less; {@code
  *       inner} keeps its rate of play
+ *   <li>{@code --model-tile-temperature <t>}: draw the tile at temperature {@code t} instead of the
+ *       temperature above; with {@code --model-temperature 0.7 --model-temperature-mode inner
+ *       --model-tile-temperature 0.3} the model draws its choices as clash-ai's exit test does
  *   <li>{@code --seed <n>}: the first battle's seed, 0 by default; each new battle ({@code R})
  *       takes the next
  * </ul>
@@ -59,6 +64,7 @@ import org.crforge.env.Schema;
  * @param towerLevel the tower level
  * @param temperature the temperature the choices are drawn at, 0 for the most likely
  * @param temperatureMode where the temperature applies
+ * @param tileTemperature the temperature the tile is drawn at
  * @param seed the first battle's seed
  */
 public record ModelSettings(
@@ -73,6 +79,7 @@ public record ModelSettings(
     int towerLevel,
     double temperature,
     TemperatureMode temperatureMode,
+    double tileTemperature,
     int seed) {
 
   /** The argument that names the model file. */
@@ -95,6 +102,7 @@ public record ModelSettings(
           "--model-sample",
           "--model-temperature",
           "--model-temperature-mode",
+          "--model-tile-temperature",
           "--seed");
 
   /**
@@ -117,6 +125,7 @@ public record ModelSettings(
     boolean sample = false;
     Double temperature = null;
     TemperatureMode temperatureMode = TemperatureMode.ALL;
+    Double tileTemperature = null;
     int seed = 0;
     for (int i = 0; i < args.length; i++) {
       String name = args[i];
@@ -147,6 +156,7 @@ public record ModelSettings(
                     throw new IllegalArgumentException(name + " is all or inner, got " + mode);
               };
         }
+        case "--model-tile-temperature" -> tileTemperature = temperature(args, ++i, name);
         case "--seed" -> seed = integer(args, ++i, name);
         default -> {
           // another program argument, such as --replay
@@ -167,6 +177,7 @@ public record ModelSettings(
     }
     checkSlots(modelDeck, modelSlots, "--model");
     checkSlots(myDeck, mySlots, "--my");
+    double drawn = sample ? 1.0 : temperature == null ? 0.0 : temperature;
     return Optional.of(
         new ModelSettings(
             model,
@@ -178,17 +189,19 @@ public record ModelSettings(
             mySlots,
             level,
             towerLevel == 0 ? level : towerLevel,
-            sample ? 1.0 : temperature == null ? 0.0 : temperature,
+            drawn,
             temperatureMode,
+            tileTemperature == null ? drawn : tileTemperature,
             seed));
   }
 
   /**
    * Whether the model draws its choices rather than takes the most likely: at any temperature but
-   * 0, and at 0 in {@link TemperatureMode#INNER} (the wait or not is still drawn).
+   * 0, at 0 in {@link TemperatureMode#INNER} (the wait or not is still drawn), and at any tile
+   * temperature but 0.
    */
   public boolean draws() {
-    return temperature > 0.0 || temperatureMode == TemperatureMode.INNER;
+    return temperature > 0.0 || temperatureMode == TemperatureMode.INNER || tileTemperature > 0.0;
   }
 
   /** Slot flags go with a deck of cards given, not with a deck of the file (which has its own). */
