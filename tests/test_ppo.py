@@ -1,5 +1,7 @@
 """PPO's pieces: returns, shaping, action log-probabilities, the league, and crforge's set_decks."""
 
+import itertools
+
 import numpy as np
 import pytest
 import torch
@@ -253,7 +255,7 @@ def test_a_limit_is_zero_inside_its_band_grows_outside_it_and_comes_back():
     assert limits.update({"abilities_per_min": 1.0})["abilities_per_min"] == 0.0
     assert limits.reward("abilities_per_min") == 0.0
     seen = [limits.update({"abilities_per_min": 2.0})["abilities_per_min"] for _ in range(20)]
-    assert seen[0] > 0 and all(b > a for a, b in zip(seen, seen[1:], strict=False))
+    assert seen[0] > 0 and all(b > a for a, b in itertools.pairwise(seen))
     assert limits.reward("abilities_per_min") < 0  # an ability now costs
     assert limits.update({"abilities_per_min": 0.1})["abilities_per_min"] < seen[-1]
     back = [limits.update({"abilities_per_min": 1.0})["abilities_per_min"] for _ in range(60)]
