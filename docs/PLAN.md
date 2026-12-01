@@ -206,6 +206,10 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
   - **The critic sees the opponent's hand, next card and elixir** during training (`--critic-hidden`), as a correction on top of the plain critic; if it isn't at least as good after the warm-up, the run falls back to the plain one. The playing model never sees them.
   - **An exploiter** (`--exploit`): a 6-hour run with no human limit, trained only to beat the current model. It joins ppo7's pilots at 20%, and the same 6-hour exploiter against ppo7's best measures how exploitable it is, a measure that can't hit a ceiling.
   - **Order:** ppo6's exit test, then `exploit6` against the model that passed, then ppo7 (starting from it, pilots: it 40%, `exploit6` 20%, ppo3 20%, generalist-v3 20%), then `exploit7`.
+  - **exploit6** (started 2026-12-01, in WSL): the model that passed is ppo5 (ppo6 failed A and C), so the exploiter trains against ppo5's best.
+    - `--exploit ppo5 --init ppo5`: a copy of ppo5 pilots the replays' decks (half by replay frequency, half toward the decks it loses with) against frozen ppo5 on Piggies EQ, every game. No human limit: `--kl-coef 0 --kl-target 0`, no mirror or self-play games.
+    - 6 hours (`--hours 6`), no early stopping. Learning rate 3e-5, three times ppo5's and ppo6's: an exploiter should find weaknesses fast, and those runs' updates were tiny (approximate KL about 0.001). Otherwise as ppo6: γ 0.9997, λ 0.98, critic warm-up 60, 1,024 battles × 128 decisions, compiled.
+    - Its in-run scorecard is its win rate against ppo5 over the reference decks (20 seeds × 2 seats each, every 40 iterations). The best snapshot becomes ppo7's 20% pilot; the final win rate is the exploitability baseline `exploit7` is compared with.
   - **One run with everything** (the user's choice): it can't say which mechanism helped; each logs its own numbers.
   - **Decision rule, fixed before the run:** as ppo6's, plus `exploit7` winning less than `exploit6` reported as "harder to exploit"; if A and S are flat or negative, the next step is one mechanism at a time.
 
