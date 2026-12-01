@@ -47,7 +47,8 @@ iteration to hold that divergence near ``--kl-target``.
 Every ``--eval-every`` iterations after the warm-up, the snapshot plays a short scorecard
 (``--eval-seeds`` seeds against each reference deck, piloted by each league pilot, the pilots'
 scores weighted as the league draws them), and the best is copied to ``best.pt``: the training
-score drifts with the league's draws, the scorecard does not. With ``--patience``, the run stops
+score drifts with the league's draws, the scorecard does not. The start's scorecard counts: it is
+``best.pt`` until a snapshot beats it, and the mark to beat. With ``--patience``, the run stops
 after that many scorecards in a row without beating the best by ``--min-gain``. ``--hours``
 counts the whole run, across resumes.
 
@@ -927,7 +928,12 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         if evaluator and start_iter == 0:
-            run_eval("start", str(init), -1)
+            # The start is the best until a snapshot beats it, and --patience counts from it: a
+            # run whose first snapshots dip below where it began must not crown the dip (ppo7's
+            # iteration 80 became best.pt at 0.647, below a start of 0.698).
+            best_eval = best_mark = run_eval("start", str(init), -1)
+            shutil.copyfile(init, out_dir / "best.pt")
+            print("  best so far: the start -> best.pt", flush=True)
         for it in range(start_iter, args.iters):
             t0 = time.time()
             warm = it < args.critic_warmup
