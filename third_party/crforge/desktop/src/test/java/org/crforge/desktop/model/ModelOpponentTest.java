@@ -6,6 +6,8 @@
 
 package org.crforge.desktop.model;
 
+// Modified for clash-ai: ModelSettings' tile temperature.
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -67,6 +69,7 @@ class ModelOpponentTest {
         ModelSettings.LEVEL,
         sample ? 1.0 : 0.0,
         ModelPolicy.TemperatureMode.ALL,
+        sample ? 1.0 : 0.0,
         0);
   }
 

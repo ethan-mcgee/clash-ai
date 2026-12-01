@@ -6,6 +6,9 @@
 
 package org.crforge.desktop.model;
 
+// Modified for clash-ai: a recurrent model (export format 2) stepped through a battle recorded in
+// PyTorch, its memory carried by ModelPolicy as in play.
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
@@ -16,6 +19,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -28,6 +33,7 @@ import org.crforge.env.VectorEnv;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -328,6 +334,58 @@ class ModelPolicyTest {
         .hasMessageContaining("no model file");
     Path junk = Files.writeString(folder.resolve("junk.onnx"), "not a model");
     assertThatThrownBy(() -> ModelPolicy.load(junk)).isInstanceOf(IOException.class);
+  }
+
+  /**
+   * A recurrent model (export format 2, {@code crforge.modelFile}) stepped through every decision
+   * of one seat of a battle its trainer played ({@code crforge.modelDecisions}, written by
+   * clash-ai's {@code clashai.export.onnx --check-battle --decisions-out}): with the memory {@link
+   * ModelPolicy.Memory} carries, past the actions the battle took, each decision's first choice
+   * log-probabilities and value are the trainer's. Skipped without both files.
+   */
+  @Test
+  @EnabledIfSystemProperty(named = "crforge.modelDecisions", matches = ".+")
+  void aRecurrentModelCarriesItsMemoryAsItsTrainerDoes() throws IOException {
+    ByteBuffer in =
+        ByteBuffer.wrap(Files.readAllBytes(Paths.get(System.getProperty("crforge.modelDecisions"))))
+            .order(ByteOrder.LITTLE_ENDIAN);
+    int first = 1 + Schema.HAND_SLOTS + Schema.ABILITY_SLOTS;
+    try (ModelPolicy model =
+        ModelPolicy.load(Paths.get(System.getProperty(ModelOpponentTest.MODEL_FILE)))) {
+      assertThat(model.recurrent()).isTrue();
+      ModelPolicy.Memory memory = model.newMemory();
+      int decisions = in.getInt();
+      float worst = 0f;
+      for (int d = 0; d < decisions; d++) {
+        int[] observation = new int[Schema.SEAT_INTS];
+        for (int i = 0; i < observation.length; i++) {
+          observation[i] = in.getInt();
+        }
+        byte[] mask = new byte[Schema.ACTIONS];
+        in.get(mask);
+        int action = in.getInt();
+        float[] want = new float[first];
+        for (int i = 0; i < first; i++) {
+          want[i] = in.getFloat();
+        }
+        float value = in.getFloat();
+        ModelPolicy.Outputs out = model.run(observation, mask, null, memory);
+        for (int i = 0; i < first; i++) {
+          if (want[i] > ModelPolicy.CLOSED) {
+            worst = Math.max(worst, Math.abs(out.first()[i] - want[i]));
+          } else {
+            assertThat(out.first()[i]).isLessThan(ModelPolicy.CLOSED);
+          }
+        }
+        assertThat(out.value()).isCloseTo(value, within(1e-3f));
+        memory.advance(out, action);
+      }
+      System.out.printf(
+          "recurrent model: %d decisions, largest first choice difference %.2e%n",
+          decisions, worst);
+      assertThat(decisions).isGreaterThan(100);
+      assertThat(worst).isLessThan(1e-3f);
+    }
   }
 
   @Test

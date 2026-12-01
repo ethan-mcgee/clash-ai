@@ -14,7 +14,7 @@ Build outputs (`build/`, `.gradle/`, the installed engine at `env/build/install/
 ## Changing crforge
 
 1. Edit the files under `third_party/crforge` and commit them with our other changes.
-2. Mark every changed file with a line near its top, as Apache-2.0 section 4(b) requires, e.g. `// Modified for clash-ai: <what and why>`.
+2. Mark every changed file with a line near its top, as Apache-2.0 section 4(b) requires, e.g. `// Modified for clash-ai: <what and why>`. Put it after the `package` line: Spotless's license-header step (`spotlessApply`) deletes anything between the header and `package`.
 3. List the change in the table below.
 4. Nothing to rebuild by hand for the engine or its Python package:
    - **Java** (`core`, `env` and the build files): `clashai` fingerprints these sources (their bytes, not file times) and, when they differ from the last build's, runs `gradlew :env:installDist` before starting the engine (`clashai.paths.ensure_engine`). Gradle compiles only what changed: about 30 s. `CLASHAI_NO_ENGINE_BUILD=1` turns this off.
@@ -29,6 +29,7 @@ A change to the battle core breaks crforge's tick-exact match with the real game
 | File | Change | Why | Commit |
 |---|---|---|---|
 | `env/.../VectorEnv.java`, `python/crforge_env/vector.py` | `setDecks` / `set_decks`: new decks for one environment's next episode | PPO draws a new opponent deck every game; without it a battle keeps its decks through every autoreset | M3 |
+| `desktop/.../model/ModelPolicy.java`, `ModelOpponent.java`, `ModelSettings.java`, their tests, `desktop/build.gradle.kts` | Export format 2: a recurrent model's memory (LSTM state, previous action and card, decisions since it acted) carried from one decision of its seat to the next, fresh each battle; `--model-tile-temperature`; `ModelPolicyTest` steps a model through a battle recorded in PyTorch (`-Pcrforge.modelDecisions`) | Every PPO model since ppo3 is recurrent, and format 1 has no state, so none could be played in the visualizer; the tile temperature lets it sample as the exit test does | Playing against the model |
 
 ## Pulling upstream updates
 
