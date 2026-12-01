@@ -211,6 +211,15 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
     - `--exploit ppo6 --init ppo6`: a copy of ppo6 pilots the replays' decks (half by replay frequency, half toward the decks it loses with) against frozen ppo6 on Piggies EQ, every game. No human limit: `--kl-coef 0 --kl-target 0`, no mirror or self-play games.
     - 6 hours (`--hours 6`), no early stopping. Learning rate 3e-5, three times ppo5's and ppo6's: an exploiter should find weaknesses fast, and those runs' updates were tiny (approximate KL about 0.001). Otherwise as ppo6: γ 0.9997, λ 0.98, critic warm-up 60, 1,024 battles × 128 decisions, compiled.
     - Its in-run scorecard is its win rate against ppo6 over the reference decks (20 seeds × 2 seats each, every 40 iterations). The best snapshot becomes ppo7's 20% pilot; the final win rate is the exploitability baseline `exploit7` is compared with.
+    - **Result** (2026-12-01, 01:04–07:05, 360 iterations, ended at its 6 hours): win rate against ppo6 by scorecard
+
+      | Start | 80 | 120 | 160 | 200 | 240 | 280 | 320 | 360 |
+      |---:|---:|---:|---:|---:|---:|---:|---:|---:|
+      | 0.398 | 0.277 | 0.360 | 0.298 | 0.375 | 0.404 | 0.446 | 0.383 | **0.465** |
+
+      - Best: iteration 360, 0.465 over 520 games, 6.7 points above its start (about 2 standard errors). It is ppo7's exploiter pilot, and **0.465 is ppo6's exploitability baseline** for `exploit7`.
+      - The first 100 iterations of learning made it worse: it drifted fast (0.05 to 0.17 from ppo6, about 13 times ppo6's own drift from ppo5) with no gain, and a restart at 1e-5 was considered at iteration 160. From iteration 200 it climbed; its training win rate in the last iterations was 0.43–0.53. Six hours was barely enough at this learning rate.
+      - Hog 2.6 stayed at 0–2% against ppo6 throughout: whatever the exploiter found, it was not with that deck. Miner Control and Royal Giant rose from 10–20% to 28–38%.
   - **One run with everything** (the user's choice): it can't say which mechanism helped; each logs its own numbers.
   - **Decision rule, fixed before the run:** as ppo6's, plus `exploit7` winning less than `exploit6` reported as "harder to exploit"; if A and S are flat or negative, the next step is one mechanism at a time.
 
