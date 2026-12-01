@@ -6,6 +6,8 @@
 
 package org.crforge.desktop.model;
 
+// Modified for clash-ai: a recurrent model's memory per battle, and the tile temperature.
+
 import java.util.List;
 import java.util.Random;
 import org.crforge.core.battle.data.GameTables;
@@ -39,6 +41,12 @@ public final class ModelOpponent {
   private final List<String> modelDeck;
   private final String modelDeckName;
   private final String myDeckName;
+
+  /**
+   * A recurrent model's memory of its seat in this battle (fresh, as each battle is a new
+   * opponent), or null for a model without memory.
+   */
+  private final ModelPolicy.Memory memory;
 
   /** The last decision the model took, or null before its first. */
   private ModelPolicy.Decision last;
@@ -74,6 +82,7 @@ public final class ModelOpponent {
     this.modelDeckName = modelDeck.name();
     this.myDeckName = myDeck.name();
     this.random = settings.draws() ? new Random(settings.seed()) : null;
+    this.memory = policy.newMemory();
   }
 
   /**
@@ -248,7 +257,9 @@ public final class ModelOpponent {
             other,
             random,
             settings.temperature(),
-            settings.temperatureMode());
+            settings.temperatureMode(),
+            settings.tileTemperature(),
+            memory);
     last = decision;
     for (int k = 0; k < Schema.HAND_SLOTS; k++) {
       lastHand[k] = handCard(side, k);

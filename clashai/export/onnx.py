@@ -1,7 +1,13 @@
-"""A trained policy as an ONNX file, in the format crforge's visualizer plays (export format 1).
+"""A trained policy as an ONNX file, in the format crforge's visualizer plays (export format 1,
+or 2 for a recurrent model).
 
     python -m clashai.export.onnx --checkpoint <run>/best.pt [--metadata <rows>/metadata.json]
-        [--deck piggies_eq] [--verify <rows folder>] [--bench]
+        [--deck piggies_eq] [--verify <rows folder>] [--bench] [--check-battle]
+
+A recurrent model (``lstm`` > 0) is exported in format 2 (:class:`OnnxRecurrentPolicy`): one
+decision of one seat, with the seat's memory from its previous decision in and the state after
+this one out. ``--check-battle`` plays a battle with the checkpoint in PyTorch and steps the graph
+through every decision of it, carrying the memory as the visualizer does.
 
 The graph takes what crforge's environment writes, nothing prepared in Python:
 
@@ -35,11 +41,33 @@ from torch import nn
 
 from .. import paths
 from ..decks import REFERENCE_DECKS
+from ..model import memory as mem
 from ..model.policy import load_net
 
 EXPORT_FORMAT = 1
+RECURRENT_FORMAT = 2
 CLOSED = -1e9
 OUTPUTS = ("first_logp", "tile_logp", "value")
+STATE_INPUTS = ("state_h", "state_c", "prev_action", "prev_card", "since")
+RECURRENT_OUTPUTS = (*OUTPUTS, "state_h_out", "state_c_out", "hand_cards")
+
+
+def start_memory(width: int) -> tuple[np.ndarray, ...]:
+    """A recurrent graph's memory inputs before a battle's first decision (batch 1)."""
+    return (np.zeros((1, width), np.float32), np.zeros((1, width), np.float32),
+            np.full(1, mem.NO_ACTION, np.int64), np.full(1, -1, np.int64),
+            np.full(1, mem.NEVER, np.int64))
+
+
+def advance_memory(memory: tuple, h: np.ndarray, c: np.ndarray, hand_cards: np.ndarray,
+                   action: int, first_ability: int, tiles: int) -> tuple[np.ndarray, ...]:
+    """The memory after a decision that picked ``action``: what a format 2 caller does
+    (:func:`clashai.model.memory.advance` with :func:`clashai.model.memory.played_cards`)."""
+    play = 0 < action < first_ability
+    card = int(hand_cards[0, (action - 1) // tiles]) if play else -1
+    since = 1 if action != 0 else min(int(memory[4][0]) + 1, mem.NEVER)
+    return (h, c, np.full(1, action, np.int64), np.full(1, card, np.int64),
+            np.full(1, since, np.int64))
 
 
 class OnnxPolicy(nn.Module):
@@ -50,6 +78,10 @@ class OnnxPolicy(nn.Module):
         self.net = net
 
     def forward(self, observations: torch.Tensor, masks: torch.Tensor):
+        header, entities, valid = self._inputs(observations)
+        return self._outputs(self.net(header, entities, valid), masks)
+
+    def _inputs(self, observations: torch.Tensor):
         net, spec = self.net, self.net.spec
         hi, ei, k = spec.header_ints, spec.entity_ints, net.config.max_entities
         header = observations[:, :hi]
@@ -61,9 +93,12 @@ class OnnxPolicy(nn.Module):
         keep = torch.nonzero(place < count.max().clamp(min=1)).squeeze(1)
         entities = table.index_select(1, keep)
         valid = keep.unsqueeze(0) < count.unsqueeze(1)
-        out = net(header, entities, valid)
+        return header, entities, valid
+
+    def _outputs(self, out: dict, masks: torch.Tensor):
+        net, spec = self.net, self.net.spec
         masks = masks.bool()
-        closed = torch.tensor(CLOSED, device=observations.device)
+        closed = torch.tensor(CLOSED, device=masks.device)
         type_mask = spec.type_mask(masks)
         first = torch.log_softmax(out["type_logits"].float().masked_fill(~type_mask, CLOSED), -1)
         first = torch.where(type_mask, first, closed)
@@ -71,6 +106,36 @@ class OnnxPolicy(nn.Module):
         tiles = net.tile_logits_all(out).float().masked_fill(~tile_mask, CLOSED)
         tiles = torch.where(tile_mask, torch.log_softmax(tiles, -1), closed)
         return first, tiles, out["value"].float()
+
+
+class OnnxRecurrentPolicy(OnnxPolicy):
+    """A recurrent network (``lstm`` > 0) for one seat's next decision (export format 2).
+
+    Besides the observation and mask it takes the seat's memory from its previous decision: the
+    core's state and its own history (:mod:`clashai.model.memory`). It gives the state after this
+    decision and the vocabulary ids of the hand's cards, from which the caller advances the
+    history once it has picked the action, as :func:`clashai.model.memory.advance` does:
+
+    - ``prev_action``: the action picked; ``prev_card``: ``hand_cards[slot]`` for a card play,
+      else -1; ``since``: 1 after any action but the wait, else ``min(since + 1, NEVER)``.
+    - Before a battle's first decision the state is zeros, ``prev_action`` NO_ACTION (-1),
+      ``prev_card`` -1 and ``since`` NEVER, as :func:`clashai.model.memory.start`.
+
+    The graph runs one decision of one seat: its batch is 1.
+    """
+
+    def forward(self, observations: torch.Tensor, masks: torch.Tensor, state_h: torch.Tensor,
+                state_c: torch.Tensor, prev_action: torch.Tensor, prev_card: torch.Tensor,
+                since: torch.Tensor):
+        header, entities, valid = self._inputs(observations)
+        memory = {"lanes": 1, "first": torch.zeros(1, dtype=torch.bool, device=masks.device),
+                  "state": (state_h[None], state_c[None]), "prev_action": prev_action,
+                  "prev_card": prev_card, "since": since}
+        out = self.net(header, entities, valid, memory)
+        first, tiles, value = self._outputs(out, masks)
+        h, c = out["state"]
+        hand = header[:, self.net.spec.header["hand_card"]].long()
+        return first, tiles, value, h[0].float(), c[0].float(), hand
 
 
 def full_observations(batch: dict, spec) -> np.ndarray:
@@ -89,37 +154,45 @@ def export(checkpoint: Path, out: Path, metadata: dict | None = None, deck: str 
     import onnx
 
     net, ckpt = load_net(checkpoint, "cpu")
-    if net.config.lstm:
-        raise ValueError("a recurrent model needs state inputs and outputs in the exported graph "
-                         "(a later export format); this format has none")
+    recurrent = bool(net.config.lstm)
     metadata = metadata or ckpt.get("metadata")
     if metadata is None:
         raise SystemExit(f"{checkpoint} holds no schema metadata: pass --metadata <rows>/metadata.json")
     if metadata["vocabulary"].get("hash") != net.spec.vocab_hash:
         raise SystemExit("the metadata's vocabulary is not the one the model was trained on")
-    model = OnnxPolicy(net.float().eval())
+    net = net.float().eval()
     if example is None:
         obs = np.zeros((2, 7024), np.int32)
         obs[:, net.spec.header["entity_count"][0]] = [3, 1]
         masks = np.ones((2, net.spec.actions), bool)
     else:
         obs, masks = example
+    if recurrent:
+        # One decision of one seat, the core run step by step (plain operations, no cuDNN LSTM).
+        net.core_steps = True
+        model = OnnxRecurrentPolicy(net)
+        inputs = (torch.from_numpy(obs[:1]), torch.from_numpy(masks[:1]),
+                  *(torch.from_numpy(a) for a in start_memory(net.config.lstm)))
+        input_names, output_names = ["observations", "masks", *STATE_INPUTS], list(RECURRENT_OUTPUTS)
+        dynamic_axes = None
+    else:
+        model = OnnxPolicy(net)
+        inputs = (torch.from_numpy(obs), torch.from_numpy(masks))
+        input_names, output_names = ["observations", "masks"], list(OUTPUTS)
+        dynamic_axes = {n: {0: "batch"} for n in (*input_names, *output_names)}
     out.parent.mkdir(parents=True, exist_ok=True)
-    batch_axis = {0: "batch"}
     torch.backends.mha.set_fastpath_enabled(False)  # the fused kernel has no ONNX form
     try:
         with torch.no_grad():
-            torch.onnx.export(
-                model, (torch.from_numpy(obs), torch.from_numpy(masks)), str(out),
-                input_names=["observations", "masks"], output_names=list(OUTPUTS),
-                dynamic_axes={n: batch_axis for n in ("observations", "masks", *OUTPUTS)},
-                opset_version=17, dynamo=False)
+            torch.onnx.export(model, inputs, str(out), input_names=input_names,
+                              output_names=output_names, dynamic_axes=dynamic_axes,
+                              opset_version=17, dynamo=False)
     finally:
         torch.backends.mha.set_fastpath_enabled(True)
     proto = onnx.load(str(out))
     d = REFERENCE_DECKS[deck]
     props = {
-        "crforge.export_format": str(EXPORT_FORMAT),
+        "crforge.export_format": str(RECURRENT_FORMAT if recurrent else EXPORT_FORMAT),
         "crforge.metadata": json.dumps(metadata),
         "crforge.name": out.stem,
         "crforge.deck": ",".join(d.cards),
@@ -171,6 +244,96 @@ def compare(path: Path, checkpoint: Path, obs: np.ndarray, masks: np.ndarray,
     first_w, first_g = want[0], got[0]
     diff["same_first_choice"] = float(np.mean(first_w.argmax(1) == first_g.argmax(1)))
     return diff
+
+
+def verify_recurrent(path: Path, checkpoint: Path, seed: int = 1_900_000,
+                     dump: Path | None = None) -> dict:
+    """Plays one Piggies EQ mirror battle (both seats) with the checkpoint in PyTorch (fp32, CPU,
+    the exit test's sampling), recording each seat's observations, masks, actions and network
+    outputs; then steps the ONNX graph through each seat's decisions with the memory advanced as
+    a format 2 caller does (:func:`advance_memory`), and returns the largest differences.
+
+    ``dump`` writes the first seat's decisions with PyTorch's outputs for crforge's
+    ``ModelPolicyTest`` (``-Pcrforge.modelDecisions``), little-endian: int32 decisions, then for
+    each the observation (int32), the mask (uint8), the action taken (int32), the first choice's
+    log-probabilities (float32, closed choices at -1e9) and the value (float32)."""
+    from ..eval.arena import Side, play
+    from ..model.policy import NetPolicy
+
+    policy = NetPolicy(checkpoint, "cpu", card_temperature=0.7, tile_temperature=0.3)
+    forward = policy.net.forward
+    seen: dict = {}
+    record: dict[tuple[int, int], list] = {}
+
+    def capture(*args, **kwargs):
+        seen["out"] = out = forward(*args, **kwargs)
+        return out
+
+    policy.net.forward = capture
+    act = policy.act
+
+    def recording(observations, masks, rng, keys=None):
+        actions = act(observations, masks, rng, keys)
+        out = seen["out"]
+        for i, key in enumerate(np.asarray(keys)):
+            record.setdefault((seen["battle"], int(key)), []).append(
+                (np.array(observations[i]), np.array(masks[i]), int(actions[i]),
+                 out["type_logits"][i].float().numpy(), float(out["value"][i])))
+        return actions
+
+    reset = policy.reset
+
+    def new_battle(n):
+        seen["battle"] = seen.get("battle", -1) + 1
+        reset(n)
+
+    policy.act, policy.reset = recording, new_battle
+    deck = REFERENCE_DECKS["piggies_eq"]
+    play(Side(policy, deck), Side(policy, deck), [seed], batch=1, threads=2)
+    policy.net.forward = forward
+    spec = policy.net.spec
+    sess = session(path, "cpu")
+    worst = {"first_logp": 0.0, "value": 0.0}
+    same = total = 0
+    if dump is not None:
+        _dump(dump, next(iter(record.values())), spec)
+    for key, steps in record.items():
+        memory = start_memory(policy.net.config.lstm)
+        for obs, mask, action, logits, value in steps:
+            got = sess.run(None, {"observations": obs[None].astype(np.int32),
+                                  "masks": mask[None].astype(bool),
+                                  **dict(zip(STATE_INPUTS, memory))})
+            first, _, v, h, c, hand = got
+            want = _expected_first(logits, mask, spec)
+            open_ = want > CLOSED / 10
+            worst["first_logp"] = max(worst["first_logp"],
+                                      float(np.abs(want[open_] - first[0][open_]).max()))
+            worst["value"] = max(worst["value"], abs(value - float(v[0])))
+            same += int(want.argmax() == first[0].argmax())
+            total += 1
+            memory = advance_memory(memory, h, c, hand, action, spec.first_ability, spec.tiles)
+    worst["same_first_choice"] = same / max(total, 1)
+    worst["decisions"] = total
+    worst["seats"] = len(record)
+    return worst
+
+
+def _expected_first(logits: np.ndarray, mask: np.ndarray, spec) -> np.ndarray:
+    type_mask = spec.type_mask(torch.from_numpy(mask[None].astype(bool)))[0]
+    logp = torch.log_softmax(torch.from_numpy(logits).masked_fill(~type_mask, CLOSED), -1)
+    return torch.where(type_mask, logp, torch.tensor(CLOSED)).numpy()
+
+
+def _dump(path: Path, steps: list, spec) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(np.int32(len(steps)).tobytes())
+        for obs, mask, action, logits, value in steps:
+            f.write(obs.astype("<i4").tobytes())
+            f.write(mask.astype(np.uint8).tobytes())
+            f.write(np.int32(action).astype("<i4").tobytes())
+            f.write(_expected_first(logits, mask, spec).astype("<f4").tobytes())
+            f.write(np.float32(value).astype("<f4").tobytes())
 
 
 def bench(path: Path, checkpoint: Path, obs: np.ndarray, masks: np.ndarray,
@@ -230,6 +393,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--deck", default="piggies_eq", choices=sorted(REFERENCE_DECKS))
     p.add_argument("--verify", help="a rows folder under <data>/rows to compare outputs on")
     p.add_argument("--bench", action="store_true")
+    p.add_argument("--check-battle", action="store_true",
+                   help="a recurrent model: play a battle in PyTorch and step the graph through it")
+    p.add_argument("--decisions-out", type=Path,
+                   help="with --check-battle: write a seat's decisions for crforge's ModelPolicyTest")
     args = p.parse_args(argv)
     out = args.out or paths.runs_dir() / "onnx" / f"{args.checkpoint.parent.name}.onnx"
     metadata = json.loads(args.metadata.read_text()) if args.metadata else None
@@ -237,6 +404,15 @@ def main(argv: list[str] | None = None) -> None:
     export(args.checkpoint, out, metadata, args.deck,
            example=(example[0][:8], example[1][:8]) if example else None)
     print(f"exported {out} ({out.stat().st_size / 1e6:.1f} MB)")
+    if args.check_battle:
+        d = verify_recurrent(out, args.checkpoint, dump=args.decisions_out)
+        print(f"one battle, {d['seats']} seats, {d['decisions']} decisions: largest difference "
+              f"first_logp {d['first_logp']:.2e}, value {d['value']:.2e}; same most likely "
+              f"first choice {d['same_first_choice']:.1%}")
+        return
+    if example and load_net(args.checkpoint, "cpu")[0].config.lstm:
+        raise SystemExit("--verify compares rows without memory; use --check-battle for a "
+                         "recurrent model")
     if example:
         obs, masks = example
         for device in ("cpu", "cuda"):
