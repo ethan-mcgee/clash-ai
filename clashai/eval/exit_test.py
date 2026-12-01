@@ -26,6 +26,9 @@ Checks, decided before the results:
 - **S** (reported, with ``--strong-pilot``): 6 minus 7, paired game by game, against the strong
   pilot
 
+Also reported, never required: where the candidate and the baseline place each card, against the
+human split over eight zones of the arena (:func:`placement_report`).
+
 Writes a Markdown report and the numbers as JSON under ``<data>/runs/exit``.
 """
 
@@ -38,7 +41,7 @@ from pathlib import Path
 
 from .. import paths
 from ..decks import PIGGIES_EQ
-from .behaviour import MEASURES, human_reference, summarize
+from .behaviour import MEASURES, ZONES, human_reference, placement_distance, summarize
 from .deck_sets import deck_set
 from .scorecard import make_policy, run_scorecard
 from .stats import paired_difference, wilson
@@ -83,6 +86,29 @@ def behaviour_check(human: dict, bot: dict, cards) -> tuple[bool, list[str]]:
         lines.append(f"| {card} | {hs[card]:.1%} | {bs.get(card, 0.0):.1%} | "
                      f"{'yes' if inside else '**no**'} |")
     return ok, lines
+
+
+def placement_report(human: dict, bot: dict, base: dict, cards) -> tuple[dict, list[str]]:
+    """Where each card is played, reported and never required: each model's distance from the
+    human split over the zones (``placement_distance``), the candidate's beside the baseline's.
+    The two play the same decks at the same sampling, so their difference is the change training
+    made. Against the human average itself even a faithful model reads 0.1-0.2: the human games
+    met other decks (human placement shifts up to 0.19 between tank and other matchups), and the
+    exit test samples tiles sharply (docs/PLAN.md, M3, 2026-12-01)."""
+    hp, cp, bp = human.get("placement", {}), bot.get("placement", {}), base.get("placement", {})
+    out, lines = {}, [("| card | human's main zone | candidate there | baseline there | "
+                       "candidate's distance | baseline's distance |"), "|---|---|---:|---:|---:|---:|"]
+    for card in sorted(cards, key=lambda c: -human.get("card_share", {}).get(c, 0.0)):
+        if card not in hp:
+            continue
+        main = max(range(len(ZONES)), key=lambda z: hp[card][z])
+        d = {who: placement_distance(hp[card], p[card]) if card in p else None
+             for who, p in (("candidate", cp), ("baseline", bp))}
+        out[card] = d
+        there = ["-" if card not in p else f"{p[card][main]:.0%}" for p in (cp, bp)]
+        lines.append(f"| {card} | {ZONES[main]} {hp[card][main]:.0%} | {there[0]} | {there[1]} | "
+                     + " | ".join("-" if x is None else f"{x:.3f}" for x in d.values()) + " |")
+    return out, lines
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -168,6 +194,7 @@ def main(argv: list[str] | None = None) -> None:
     base_bot = summarize([g["behaviour"] for gs in results["heldout_baseline"]["games"].values()
                           for g in gs if g.get("behaviour")])
     d_ok, d_lines = behaviour_check(human, bot, PIGGIES_EQ.cards)
+    placement, place_lines = placement_report(human, bot, base_bot, PIGGIES_EQ.cards)
 
     a_ok, c_ok = a_low > 0, c_low > 0.5
     passed = a_ok and c_ok and d_ok
@@ -218,7 +245,11 @@ def main(argv: list[str] | None = None) -> None:
               f"Piggies EQ games)"), "", *d_lines, "",
               "Baseline medians for comparison: " + ", ".join(
                   f"{m} {base_bot[m]['p50']:.2f}" for m in MEASURES if base_bot.get(m)), "",
-              f"Took {(time.time() - t0) / 60:.0f} min."]
+              "## Placement (reported, not a check)", "",
+              ("Each card's distance from the human split of its plays over eight zones of the "
+               "arena (0 the same, 1 no overlap). Compare the candidate with the baseline: they "
+               "met the same decks at the same sampling, which the human games did not."), "",
+              *place_lines, "", f"Took {(time.time() - t0) / 60:.0f} min."]
 
     out = runs / "exit"
     out.mkdir(parents=True, exist_ok=True)
@@ -230,6 +261,7 @@ def main(argv: list[str] | None = None) -> None:
                    "C": [c_score, c_low, c_high, len(mirror)], "D": d_ok,
                    **({"S": list(s_result)} if s_result is not None else {}),
                    "human": human, "candidate_behaviour": bot, "baseline_behaviour": base_bot,
+                   "placement": placement,
                    "scorecards": {k: str(r["path"]) for k, r in results.items()}}, f, indent=1)
     print("\n".join(lines))
     print(f"\nreport written to {out / (stem + '.md')}")
