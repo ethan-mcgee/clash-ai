@@ -196,3 +196,100 @@ def test_set_decks_changes_a_battles_next_game_only():
         assert seat1_deck(0) == sorted(golem.cards) and seat1_deck(1) == sorted(hog.cards)
         with pytest.raises(ValueError):
             v.set_decks(0, ["Knight"] * 8, list(golem.cards))
+
+
+# -- ppo7: the exact divergence, the behaviour limits, the critic's correction ---------------------
+
+def test_exact_kl_matches_a_hand_computation_and_is_zero_for_the_same_policy():
+    from clashai.train.anchor import NEG, exact_kl
+
+    p = torch.tensor([[0.5, 0.25, 0.25, 0.0]])
+    q = torch.tensor([[0.25, 0.25, 0.5, 0.0]])
+    closed = torch.tensor([[False, False, False, True]])
+    logp = torch.log(p).masked_fill(closed, NEG)
+    logq = torch.log(q).masked_fill(closed, NEG)
+    want = 0.5 * np.log(2) + 0.25 * np.log(0.5)
+    assert exact_kl(logp, logq).item() == pytest.approx(want, abs=1e-6)
+    assert exact_kl(logp, logp).item() == pytest.approx(0.0, abs=1e-7)
+    # A closed choice adds nothing to the gradient either.
+    logp = logp.clone().requires_grad_(True)
+    exact_kl(logp, logq).backward()
+    assert torch.isfinite(logp.grad).all()
+
+
+def _limits():
+    from clashai.train.anchor import Limits
+
+    human = {"plays_per_min": {"p10": 8.0, "p50": 10.0, "p90": 12.0},
+             "abilities_per_min": {"p10": 0.5, "p50": 1.0, "p90": 1.5},
+             "full_elixir_share": {"p10": 0.0, "p50": 0.05, "p90": 0.1},
+             "first_play_s": {"p10": 8.0, "p50": 10.0, "p90": 14.0},
+             "card_share": {"Log": 0.1}}
+    start = {m: {"p50": human[m]["p50"]} for m in human if m != "card_share"}
+    start["card_share"] = {"Log": 0.1}
+    limits = Limits()
+    limits.set_bands(human, start, {}, ["Log"], 3.0, 240.0)
+    return limits
+
+
+def test_limits_bands_are_the_narrowed_human_range_scaled_by_training_against_the_exit_test():
+    from clashai.train.anchor import Limits
+
+    limits = _limits()
+    assert limits.bands["plays_per_min"] == pytest.approx((8.4, 11.6))
+    assert limits.bands["card:Log"] == pytest.approx((0.05 + 0.015, 0.2 - 0.015))
+    # The starting model plays 20% faster in training than in its exit test: the band follows.
+    human = {m: {"p10": 8.0, "p50": 10.0, "p90": 12.0} for m in
+             ("plays_per_min", "abilities_per_min", "full_elixir_share", "first_play_s")}
+    human["card_share"] = {}
+    other = Limits()
+    other.set_bands(human, {m: {"p50": 10.0} for m in human}, {"plays_per_min": 12.0}, [], 3.0,
+                    240.0)
+    assert other.bands["plays_per_min"] == pytest.approx((8.4 * 1.2, 11.6 * 1.2))
+
+
+def test_a_limit_is_zero_inside_its_band_grows_outside_it_and_comes_back():
+    limits = _limits()
+    assert limits.update({"abilities_per_min": 1.0})["abilities_per_min"] == 0.0
+    assert limits.reward("abilities_per_min") == 0.0
+    seen = [limits.update({"abilities_per_min": 2.0})["abilities_per_min"] for _ in range(20)]
+    assert seen[0] > 0 and all(b > a for a, b in zip(seen, seen[1:], strict=False))
+    assert limits.reward("abilities_per_min") < 0  # an ability now costs
+    assert limits.update({"abilities_per_min": 0.1})["abilities_per_min"] < seen[-1]
+    back = [limits.update({"abilities_per_min": 1.0})["abilities_per_min"] for _ in range(60)]
+    assert abs(back[-1]) < 0.01  # the integral leaks away inside the band
+    low = [limits.update({"plays_per_min": 5.0})["plays_per_min"] for _ in range(5)]
+    assert low[-1] < 0 and limits.reward("plays_per_min") > 0  # too few plays: a play earns
+    assert max(abs(x) for x in limits.update({"plays_per_min": -1e9}).values()) <= limits.cap
+    restored = type(limits)()
+    restored.load_state_dict(limits.state_dict())
+    assert restored.multiplier == limits.multiplier and restored.bands == limits.bands
+
+
+def test_limit_rewards_charge_each_counted_action():
+    from clashai.train.anchor import limit_rewards
+
+    limits = _limits()
+    for _ in range(5):
+        limits.update({"abilities_per_min": 3.0, "card:Log": 0.5, "first_play_s": 30.0})
+    tiles, first_ability = 10, 41
+    header = np.zeros((4, 3), np.int64)
+    header[:, 0] = 7  # hand slot 0 holds card 7 ("Log" below)
+    vocabulary = [f"c{i}" for i in range(10)]
+    vocabulary[7] = "Log"
+    actions = np.array([0, 1 + 3, first_ability, 0])  # wait, Log at tile 3, an ability, wait
+    played = np.array([False, False, True, True])
+    r = limit_rewards(limits, header, actions, played, np.array([0, 0, 0, 0]), 2, vocabulary,
+                      tiles, first_ability)
+    assert r[0] < 0  # a wait before the first play, while the first play is too late
+    assert r[1] < 0  # a Log while Log is over its share
+    assert r[2] < 0  # an ability while abilities are too many
+    assert r[3] == 0
+
+
+def test_the_critics_correction_starts_at_zero():
+    from clashai.train.hidden import HiddenCorrection
+
+    c = HiddenCorrection(vocab=20, d_match=8)
+    hidden = torch.tensor([[1, 2, 3, 25, -1, 50_000]])
+    assert c(torch.randn(1, 8), hidden).item() == 0.0

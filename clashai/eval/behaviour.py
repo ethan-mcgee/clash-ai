@@ -48,6 +48,13 @@ class Behaviour:
         self.last = np.zeros(n, np.int64)
         self.cards = np.zeros((n, len(self.vocabulary)), np.int64)
 
+    def clear(self, games) -> None:
+        """Starts the given games afresh (PPO's battles restart one at a time)."""
+        for counts in (self.decisions, self.full, self.plays, self.abilities, self.last,
+                       self.cards):
+            counts[games] = 0
+        self.first[games] = np.iinfo(np.int64).max
+
     def add(self, games: np.ndarray, header: np.ndarray, actions: np.ndarray) -> None:
         """Decisions of the given games (an index per decision, repeats allowed): their header
         ints ``(k, H)`` and the actions taken ``(k,)``."""

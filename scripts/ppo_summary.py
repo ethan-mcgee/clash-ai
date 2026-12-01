@@ -59,8 +59,25 @@ def summary(name: str) -> str:
     else:
         parts.append(f"kl_ref {avg('kl_ref', '{:.4f}')}, clip {avg('clip_frac')}, "
                      f"entropy {avg('entropy')}")
+    if any("kl_type" in r for r in recent):  # --kl-exact
+        parts.append(f"exact KL: type {avg('kl_type', '{:.4f}')} (weight "
+                     f"{avg('kl_coef_type', '{:.3g}')}; on plays {avg('kl_type_plays', '{:.4f}')}, "
+                     f"on waits {avg('kl_type_waits', '{:.4f}')}), tile {avg('kl_tile', '{:.4f}')} "
+                     f"(weight {avg('kl_coef_tile', '{:.3g}')})")
+    if any("bc_type_nll" in r for r in recent):  # --bc-coef
+        parts.append(f"human replays: type nll {avg('bc_type_nll')}, tile nll "
+                     f"{avg('bc_tile_nll')}")
     parts.append(f"critic ev {avg('explained_variance', '{:.2f}')}, "
                  f"plays/min {avg('plays_per_minute', '{:.1f}')}")
+    if "explained_variance_hidden" in last:  # --critic-hidden
+        parts.append(f"critic ev plain {avg('explained_variance_plain', '{:.2f}')}, with the "
+                     f"opponent's hand {avg('explained_variance_hidden', '{:.2f}')} "
+                     f"({'used' if last.get('critic_hidden_used') else 'not used'})")
+    if last.get("limits"):  # --behaviour-limits
+        active = [f"{m} {fmt(x['measure'], '{:.3g}')} outside {x['lo']:.3g}-{x['hi']:.3g} "
+                  f"({x['multiplier']:+.2f})" for m, x in last["limits"].items() if x["multiplier"]]
+        parts.append("limits active: " + (", ".join(active) or "none")
+                     + f" (over the last {last.get('limit_games', 0)} games)")
     if any("piggies_abilities_per_minute" in r for r in recent):
         parts.append(f"Piggies EQ: plays/min {avg('piggies_plays_per_minute', '{:.1f}')}, "
                      f"abilities/min {avg('piggies_abilities_per_minute', '{:.2f}')}")
