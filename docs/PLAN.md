@@ -221,6 +221,30 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
     - **Imitation on human battles:** `--bc-coef 0.1` (every 4th minibatch) on `dataset/all-screen-team0-v0-t0-prefix`. In the smoke test ppo6's loss there was 0.24 a decision for the type and 0.06–0.09 for the tile, so this is a light pull.
     - **Critic:** `--critic-hidden`, falling back to the plain critic if the correction explains the returns less well after the warm-up.
     - **Checked before queuing:** a smoke test with every mechanism on (four pilots, `pfsp`, both KL parts adapting, limits, the hidden critic, the imitation loss, a scorecard). The WSL copy of the prefix dataset was incomplete (71,986 of 125,612 battles) and was synced from D: first.
+    - **Run** (2026-12-01 07:07 to 2026-12-02 04:30, 800 iterations, 21.2 hours; stopped by patience: five scorecards without beating 0.772 by 0.01). In-run scorecard, 2,080 games each, against ppo6 / `exploit6` / ppo3 / generalist-v3:
+
+      | Snapshot | Score | ppo6 | `exploit6` | ppo3 | generalist-v3 |
+      |---|---:|---:|---:|---:|---:|
+      | start (ppo6's best) | 0.698 | 0.632 | 0.481 | 0.800 | 0.944 |
+      | 80 | 0.647 | 0.523 | 0.481 | 0.775 | 0.933 |
+      | 120 | 0.707 | 0.612 | 0.535 | 0.827 | 0.952 |
+      | 200 | 0.726 | 0.637 | 0.573 | 0.837 | 0.946 |
+      | 280 | 0.703 | 0.585 | 0.567 | 0.837 | 0.944 |
+      | 320 | 0.739 | 0.662 | 0.587 | 0.813 | 0.971 |
+      | 440 | 0.755 | 0.685 | 0.587 | 0.848 | 0.971 |
+      | 480 | 0.763 | 0.684 | 0.637 | 0.856 | 0.954 |
+      | 520 | 0.734 | 0.617 | 0.598 | 0.867 | 0.969 |
+      | 600 | 0.772 | 0.685 | 0.639 | 0.887 | 0.963 |
+      | 720 | 0.774 | 0.713 | 0.633 | 0.852 | 0.960 |
+      | **800 (best)** | **0.778** | **0.713** | **0.638** | 0.856 | **0.973** |
+
+      - Best: iteration 800, 0.778, 8 points above its start; against the exploiter 15.7 points (0.481 to 0.638). Its weakest decks went from LavaLoon 49%, Golem 52%, Mega Knight 58% to Golem 63%, Mega Knight 63%, LavaLoon 64%.
+      - The first trained scorecard dipped (0.647 at 80) and the run recovered by 120. The start did not count as the best to beat, so the dip became `best.pt` until 120 and patience counted from it; fixed for ppo8.
+      - Against ppo6 it swung twice (0.585 at 280, 0.617 at 520) and recovered each time: a cycle between the opponents, not a lasting trade.
+      - Drift: timing and card choice rose from 0.009 to 0.022 a decision, reaching its target 0.02 only after iteration 260; its weight left the floor late (0.03 at the end). Placement used 0.045 of its 0.075. Update size stayed tiny all run: approximate KL 0.0006-0.0007 an iteration, 0.7-0.8% clipped.
+      - Behaviour limits: only full elixir share ever engaged (the model sat at full elixir less than the human 10th percentile), with a multiplier of at most 0.02; every other measure stayed inside its band. Piggies EQ: 11.4 plays and 1.4 abilities a minute in training's units.
+      - Human replays (imitation loss): 0.24 to 0.17 a decision for the type, 0.11 for the tile. The critic with the opponent's hand was kept (explained variance 0.95, plain 0.94).
+      - Speed: about 80 s an iteration after the warm-up (55 s during it); the first ten iterations after each snapshot ran 6-12 s slower from about iteration 280, as battles moved from the old self-play opponents to the newly drawn ones.
     - **Exit test:** ppo7's best against ppo6's best, training pilot ppo6, strong pilot ppo4, under ppo6's rule; then `exploit7` against ppo7's best with `exploit6`'s settings.
 
   - **Run** (WSL, 2026-11-30): stopped by hand at iteration 174 (3.7 h, 69 s an iteration). The in-run scorecard (1,560 games against the reference decks, all three pilots, weighted as the league draws them) went from 0.677 at the start (ppo5 itself) to its best, 0.767, at iteration 80, then 0.756 and 0.762 at 120 and 160. Against ppo5 it rose from 0.512 to 0.665 at iteration 80 and fell back to 0.627; against ppo3 it kept rising (0.794 to 0.842). The drift to ppo5 sat at 0.026–0.029 against the 0.02 target from about iteration 100, with the controller holding it there: the same stall as ppo5's. Abilities 1.30–1.40 a minute throughout. Weakest decks at every scorecard: Golem (48–59%), Lavaloon, Mega Knight.
