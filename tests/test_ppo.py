@@ -171,6 +171,23 @@ def test_the_opponent_pool_holds_no_held_out_deck():
     assert not any(is_held_out(d.cards) for d in decks)
 
 
+def test_extra_decks_are_named_decks_never_held_out_with_shares_that_fit():
+    from clashai.decks import EXTRA_DECKS
+    from clashai.train.ppo import parse_extra_decks
+
+    assert parse_extra_decks([]) == []
+    assert parse_extra_decks(["mk_hero_balloon"]) == [("mk_hero_balloon", 0.2)]
+    assert parse_extra_decks(["mk_hero_balloon:0.35"]) == [("mk_hero_balloon", 0.35)]
+    for bad in (["no_such_deck"], ["mk_hero_balloon:0"], ["mk_hero_balloon:1.5"],
+                ["mk_hero_balloon", "mk_hero_balloon"]):
+        with pytest.raises(SystemExit):
+            parse_extra_decks(bad)
+    for deck in EXTRA_DECKS.values():
+        assert not is_held_out(deck) and deck.name not in REFERENCE_DECKS
+    # Evo Mega Knight, Hero Balloon, Evo Lumberjack: crforge's flags, evolution 1 and hero 2.
+    assert EXTRA_DECKS["mk_hero_balloon"].slots(1) == [1, 2, 1, 0, 0, 0, 0, 0]
+
+
 @pytest.mark.engine
 def test_set_decks_changes_a_battles_next_game_only():
     from clashai.sim.env import make_vector

@@ -270,20 +270,8 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
       - The gain is broad: against ppo4, ppo7 is ahead of ppo6 on 19 of the 20 held-out decks and level on the other (held_20, 53%). A is near its ceiling, so B and S show the size of the gain. Its weakest held-out decks against ppo4 are held_12 (35%), held_03 (37%) and held_02 (38%).
       - Placement (reported): every card within 0.031 of ppo6's distance from the human split except Ice Spirits (0.302 against 0.247), which ppo7 plays less often in the front lane (14%, ppo6 18%, humans 25%).
       - `exploit7` has not run yet.
-
-  - **Run** (WSL, 2026-11-30): stopped by hand at iteration 174 (3.7 h, 69 s an iteration). The in-run scorecard (1,560 games against the reference decks, all three pilots, weighted as the league draws them) went from 0.677 at the start (ppo5 itself) to its best, 0.767, at iteration 80, then 0.756 and 0.762 at 120 and 160. Against ppo5 it rose from 0.512 to 0.665 at iteration 80 and fell back to 0.627; against ppo3 it kept rising (0.794 to 0.842). The drift to ppo5 sat at 0.026–0.029 against the 0.02 target from about iteration 100, with the controller holding it there: the same stall as ppo5's. Abilities 1.30–1.40 a minute throughout. Weakest decks at every scorecard: Golem (48–59%), Lavaloon, Mega Knight.
-  - **Exit test** (2026-12-01, `runs/exit/20261201-004038-ppo6-ct0.7-tt0.3-vs-ppo5-ct0.7-tt0.3.md`; 12,400 games, 41 min):
-
-    | Check | ppo6 against ppo5 | |
-    |---|---|---|
-    | A: held-out decks, held-out pilot | +0.5 points (−0.9 to +2.0) | fail |
-    | B: held-out decks, training pilot (ppo5) | +3.5 points (+0.6 to +6.4) | reported |
-    | C: mirror | 54.5% (49.6% to 59.3%), 400 games | fail |
-    | D: behaviour | every measure and card inside the human range; plays 9.57 a minute, abilities 1.30 | pass |
-    | S: held-out decks, strong pilot (ppo4) | +2.9 points (+0.1 to +5.8) | reported |
-
-    - Scores on the same 2,000 held-out games: against the held-out pilot ppo6 93.8%, ppo5 93.2% (A is at its ceiling, as expected); against ppo4 49.4% and 46.4%.
-    - **Result: not a pass.** Under the rule: A fails, D passes, and S is above 0, but only just (its interval starts at +0.1). So ppo5 stays the M3 model, and whether S should replace A as the required check is for the user to decide. ppo6's gain is small and real against the strong and training pilots (+3 to +3.5 points), and the mirror leans its way without reaching significance.
+  - **The next run trains against the user's deck** (the user's choice, 2026-12-01): Evo Mega Knight, Hero Balloon, Evo Lumberjack, Electro Wizard, Tesla, Arrows, Skeleton Army, Dart Goblin (`mk_hero_balloon` in `clashai.decks.EXTRA_DECKS`; crforge's names RageBarbarian and BlowdartGoblin). Piggies EQ never meets it in the replays, nor any deck sharing six of its cards, and it is not held out. `--extra-deck mk_hero_balloon` puts it in 20% of the league's games, piloted by the league's pilots; its games stay out of the league's counts and score and are logged and scorecarded on their own.
+    - Before training on it (50 games a cell, Piggies EQ against the deck piloted by each pilot, sampling as the scorecard): ppo6 0.76 against ppo6 piloting it, 0.50 against `exploit6`, 0.86 against ppo3, 0.92 against generalist-v3; ppo7's iteration 200 0.80, 0.38, 0.78, 0.92. No pilot has played this deck, so they may pilot it below a human: the user's own games with it in the visualizer are the better measure.
 
   - **Run** (WSL, 2026-11-30): stopped by hand at iteration 174 (3.7 h, 69 s an iteration). The in-run scorecard (1,560 games against the reference decks, all three pilots, weighted as the league draws them) went from 0.677 at the start (ppo5 itself) to its best, 0.767, at iteration 80, then 0.756 and 0.762 at 120 and 160. Against ppo5 it rose from 0.512 to 0.665 at iteration 80 and fell back to 0.627; against ppo3 it kept rising (0.794 to 0.842). The drift to ppo5 sat at 0.026–0.029 against the 0.02 target from about iteration 100, with the controller holding it there: the same stall as ppo5's. Abilities 1.30–1.40 a minute throughout. Weakest decks at every scorecard: Golem (48–59%), Lavaloon, Mega Knight.
   - **Exit test** (2026-12-01, `runs/exit/20261201-004038-ppo6-ct0.7-tt0.3-vs-ppo5-ct0.7-tt0.3.md`; 12,400 games, 41 min):

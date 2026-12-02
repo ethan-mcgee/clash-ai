@@ -95,3 +95,16 @@ _REFERENCE = [
 ]
 
 REFERENCE_DECKS: dict[str, Deck] = {d.name: d for d in [PIGGIES_EQ, *_REFERENCE]}
+
+# Decks named for training on purpose (``ppo --extra-deck``) and for play (``scripts/play.ps1
+# -MyDeck``), kept out of REFERENCE_DECKS so the in-run scorecard stays comparable across runs.
+# crforge's names are Supercell's internal ones: Lumberjack is RageBarbarian, Dart Goblin
+# BlowdartGoblin. Flags: 1 an evolution, 2 a hero.
+EXTRA_DECKS: dict[str, Deck] = {d.name: d for d in [
+    # The user's deck (2026-12-01); never met by Piggies EQ in the replays, nor any deck sharing
+    # six of its cards.
+    Deck("mk_hero_balloon", ("MegaKnight", "Balloon", "RageBarbarian", "ElectroWizard", "Tesla",
+                             "Arrows", "SkeletonArmy", "BlowdartGoblin"),
+         evolutions=("MegaKnight", "RageBarbarian"), archetype="bridge_spam",
+         flags=(1, 2, 1, 0, 0, 0, 0, 0)),
+]}
