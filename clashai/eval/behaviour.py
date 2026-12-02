@@ -6,9 +6,12 @@ Per game, from that seat's decisions (every 5 ticks) and the action taken at eac
 - ``full_elixir_share``: the share of decisions taken at full elixir (10), elixir going to waste
 - ``first_play_s``: when the first card was played, in seconds of game time
 - ``cards``: how many times each card was played, by name
+- ``zones``: where each card was played, as counts over :data:`ZONES` (see :func:`zone_of`)
 
 A game that is still being fed can be read at any time. :func:`summarize` gives each measure's
-mean and its 10th, 50th and 90th percentiles over games, and each card's share of all plays.
+mean and its 10th, 50th and 90th percentiles over games, each card's share of all plays, and each
+card's split of its plays over the zones (``placement``); :func:`placement_distance` compares
+two such splits.
 :func:`human_reference` measures the human seats of one deck in a labelled dataset.
 """
 
@@ -25,6 +28,27 @@ TICKS_PER_SECOND = 20
 FULL_ELIXIR = 100_000
 """Elixir in the observation is counted in ten-thousandths: 10 elixir is 100,000."""
 MEASURES = ("plays_per_min", "abilities_per_min", "full_elixir_share", "first_play_s")
+ZONES = ("back_centre", "back_lane", "middle_centre", "middle_lane", "front_centre", "front_lane",
+         "enemy_centre", "enemy_lane")
+"""Where a play lands, in the player's own frame: its depth (back: rows 0-5, behind the princess
+towers; middle: 6-11; front: 12-15, up to the river; enemy: the enemy's half, 16-31) and whether it
+is in the centre six columns (6-11) or a lane. Left and right lanes are one zone, as the model
+plays mirrored games alike."""
+DEPTHS = (6, 12, 16)  # the first row of the middle, front and enemy depths
+
+
+def zone_of(tile: np.ndarray, cols: int = 18) -> np.ndarray:
+    """The zone (index into :data:`ZONES`) of each tile, ``row * cols + col`` of the 18 x 32 grid."""
+    row, col = np.divmod(np.asarray(tile), cols)
+    depth = np.searchsorted(np.asarray(DEPTHS), row, side="right")
+    lane = (col < cols // 2 - 3) | (col >= cols // 2 + 3)
+    return 2 * depth + lane
+
+
+def placement_distance(human: list[float], bot: list[float]) -> float:
+    """How far apart two splits over the zones are: half the sum of the share differences (the
+    total variation distance), 0 when they are equal and 1 when they share no zone."""
+    return 0.5 * float(np.abs(np.asarray(human) - np.asarray(bot)).sum())
 
 
 class Behaviour:
@@ -36,6 +60,7 @@ class Behaviour:
         self.hand = np.asarray(header["hand_card"][:hand_slots])
         self.vocabulary = list(vocabulary)
         self.tiles, self.first_ability = tiles, first_ability
+        self.cols = 18  # the action grid is 18 tiles across (crforge docs/environment.md)
         self.decision_ticks = decision_ticks
         self.reset(n)
 
@@ -47,6 +72,14 @@ class Behaviour:
         self.first = np.full(n, np.iinfo(np.int64).max, np.int64)
         self.last = np.zeros(n, np.int64)
         self.cards = np.zeros((n, len(self.vocabulary)), np.int64)
+        self.zones = np.zeros((n, len(self.vocabulary), len(ZONES)), np.int64)
+
+    def clear(self, games) -> None:
+        """Starts the given games afresh (PPO's battles restart one at a time)."""
+        for counts in (self.decisions, self.full, self.plays, self.abilities, self.last,
+                       self.cards, self.zones):
+            counts[games] = 0
+        self.first[games] = np.iinfo(np.int64).max
 
     def add(self, games: np.ndarray, header: np.ndarray, actions: np.ndarray) -> None:
         """Decisions of the given games (an index per decision, repeats allowed): their header
@@ -66,6 +99,8 @@ class Behaviour:
             np.add.at(self.plays, games[rows], 1)
             np.minimum.at(self.first, games[rows], tick[rows])
             np.add.at(self.cards, (games[rows][known], card[known]), 1)
+            zone = zone_of((actions[rows] - 1) % self.tiles, self.cols)
+            np.add.at(self.zones, (games[rows][known], card[known], zone[known]), 1)
 
     def game(self, i: int) -> dict:
         minutes = (self.last[i] + self.decision_ticks) / (60 * TICKS_PER_SECOND)
@@ -78,6 +113,8 @@ class Behaviour:
             "first_play_s": (None if first == np.iinfo(np.int64).max
                              else float(first / TICKS_PER_SECOND)),
             "cards": {self.vocabulary[c]: int(k) for c, k in enumerate(self.cards[i]) if k},
+            "zones": {self.vocabulary[c]: self.zones[i, c].tolist()
+                      for c, k in enumerate(self.cards[i]) if k},
         }
 
 
@@ -95,6 +132,12 @@ def summarize(games: Sequence[dict]) -> dict:
         cards.update(g.get("cards", {}))
     total = sum(cards.values())
     out["card_share"] = {c: k / total for c, k in cards.most_common()} if total else {}
+    zones: dict[str, np.ndarray] = {}
+    for g in games:
+        for c, z in g.get("zones", {}).items():
+            zones[c] = zones.get(c, 0) + np.asarray(z, np.float64)
+    out["placement"] = {c: (z / z.sum()).tolist() for c, z in zones.items() if z.sum()}
+    out["placement_plays"] = {c: int(z.sum()) for c, z in zones.items()}
     return out
 
 
@@ -103,7 +146,9 @@ def human_reference(dataset: Path, cards: Sequence[str], cache: Path | None = No
     dataset (``<dataset>/index.jsonl`` and ``battles/<tag>.npz``). Cached in ``cache`` if given."""
     if cache is not None and cache.exists():
         with open(cache, encoding="utf-8") as f:
-            return json.load(f)
+            cached = json.load(f)
+        if "placement" in cached:  # older caches have no placement: measured again
+            return cached
     from ..model.spec import Spec
 
     with open(dataset / "metadata.json", encoding="utf-8") as f:

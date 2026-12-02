@@ -144,6 +144,9 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
   - B (reported): the same against the training pilot.
   - C (required): the candidate beats the baseline in the Piggies EQ mirror, 95% interval above 50%.
   - D (required): behaviour (`clashai/eval/behaviour.py`). The candidate's median game is inside the 10th–90th percentile of 2,405 human Piggies EQ games for plays per minute, abilities per minute, share of decisions at full elixir and time of the first play. Each card is played at between half and twice its human share.
+  - Placement (reported, never required; added 2026-12-01): each card's split of its plays over eight zones of the arena (four depths, centre or lane), as a distance from the human split (0 the same, 1 no overlap), the candidate's beside the baseline's.
+    - Reviewed with the user on 2026-12-01: D's ranges stay as they are (10th–90th percentile; cards 0.5–2×). Past medians sit well inside them, and D has only failed once (ppo4's abilities); the drift penalty, not D, is what stops each run.
+    - Why placement isn't a check: no single limit was sound. In 320-game samples even the imitation model (generalist-v3) is 0.04–0.15 from the human split, ppo3 up to 0.18, ppo5 0.23 (Ice Spirits), ppo4 0.34. Most of that isn't training: the exit test samples tiles sharply (temperature 0.3), and its held-out decks aren't the decks the human games met. Human placement itself shifts up to 0.19 (Archer Queen) between games against tank decks and the rest, against 0.085 between winners and losers, and under 0.03 between two random halves of the human games. The baseline beside the candidate is the fair comparison: same decks, same sampling.
   - Report and numbers under `<data>/runs/exit`.
 - Changes since the first build (branch `ppo/compile`):
   - The networks run on rows grouped by unit count, with the trunk compiled (`--compile`). What survives an iteration is frozen out of Python's garbage collection.
@@ -194,6 +197,45 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
     | D fails | Rejected, whatever its strength |
     | A fails, D passes, S clearly above 0 | Not a pass under today's rule; discuss making S the required check |
     | A and S both flat or negative | No gain. The next run is the control: the re-anchor alone, then one change at a time |
+- **ppo7** (planned 2026-11-30, from the research in `docs/RESEARCH.md`, "Ideas from outside Clash Royale"):
+  - **Why:** PPO isn't the limit; the human-likeness penalty is. Updates are tiny (approximate KL 0.001, under 1% clipped), and every run stalls once its drift reaches the target. The penalty is also blunt: one sampled number per decision.
+  - **A smarter human limit:**
+    - the exact divergence to the reference, split into timing and card choice (*type*) and placement (*tile*), each with its own target (`--kl-exact`);
+    - limits on the behaviours the exit test checks (plays, abilities, full elixir, first play) and on each card's rate, each held inside the human 10th–90th percentile band by a proportional-integral controller (`--behaviour-limits`). With these, the type target can loosen; the tile target stays, since placement is only reported in the exit test, never limited (the user's choice, 2026-12-01);
+    - an imitation loss on human replays during PPO (`--bc-coef`).
+  - **The critic sees the opponent's hand, next card and elixir** during training (`--critic-hidden`), as a correction on top of the plain critic; if it isn't at least as good after the warm-up, the run falls back to the plain one. The playing model never sees them.
+  - **An exploiter** (`--exploit`): a 6-hour run with no human limit, trained only to beat the current model. It joins ppo7's pilots at 20%, and the same 6-hour exploiter against ppo7's best measures how exploitable it is, a measure that can't hit a ceiling.
+  - **Order:** ppo6's exit test, then `exploit6` against the model that passed, then ppo7 (starting from it, pilots: it 40%, `exploit6` 20%, ppo3 20%, generalist-v3 20%), then `exploit7`.
+  - **Base model: ppo6** (the user's choice, 2026-12-01). By the rule ppo5 is still the M3 model (ppo6 failed A and C), but ppo6 is ahead against the strong and training pilots (S +2.9, B +3.5) and in the mirror (54.5%, not significant), so `exploit6` and ppo7 build on it. ppo7 starts from ppo6's best and keeps ppo6's changes (three-pilot league, γ 0.9997 and λ 0.98, snapshot history by `pfsp`) under ppo7's own; its pilots become ppo6 40%, `exploit6` 20%, ppo3 20%, generalist-v3 20%, and its exit test's baseline is ppo6.
+  - **exploit6** (started 2026-12-01, in WSL): trains against ppo6's best.
+    - `--exploit ppo6 --init ppo6`: a copy of ppo6 pilots the replays' decks (half by replay frequency, half toward the decks it loses with) against frozen ppo6 on Piggies EQ, every game. No human limit: `--kl-coef 0 --kl-target 0`, no mirror or self-play games.
+    - 6 hours (`--hours 6`), no early stopping. Learning rate 3e-5, three times ppo5's and ppo6's: an exploiter should find weaknesses fast, and those runs' updates were tiny (approximate KL about 0.001). Otherwise as ppo6: γ 0.9997, λ 0.98, critic warm-up 60, 1,024 battles × 128 decisions, compiled.
+    - Its in-run scorecard is its win rate against ppo6 over the reference decks (20 seeds × 2 seats each, every 40 iterations). The best snapshot becomes ppo7's 20% pilot; the final win rate is the exploitability baseline `exploit7` is compared with.
+    - **Result** (2026-12-01, 01:04–07:05, 360 iterations, ended at its 6 hours): win rate against ppo6 by scorecard
+
+      | Start | 80 | 120 | 160 | 200 | 240 | 280 | 320 | 360 |
+      |---:|---:|---:|---:|---:|---:|---:|---:|---:|
+      | 0.398 | 0.277 | 0.360 | 0.298 | 0.375 | 0.404 | 0.446 | 0.383 | **0.465** |
+
+      - Best: iteration 360, 0.465 over 520 games, 6.7 points above its start (about 2 standard errors). It is ppo7's exploiter pilot, and **0.465 is ppo6's exploitability baseline** for `exploit7`.
+      - The first 100 iterations of learning made it worse: it drifted fast (0.05 to 0.17 from ppo6, about 13 times ppo6's own drift from ppo5) with no gain, and a restart at 1e-5 was considered at iteration 160. From iteration 200 it climbed; its training win rate in the last iterations was 0.43–0.53. Six hours was barely enough at this learning rate.
+      - Hog 2.6 stayed at 0–2% against ppo6 throughout: whatever the exploiter found, it was not with that deck. Miner Control and Royal Giant rose from 10–20% to 28–38%.
+  - **One run with everything** (the user's choice): it can't say which mechanism helped; each logs its own numbers.
+  - **Decision rule, fixed before the run:** as ppo6's, plus `exploit7` winning less than `exploit6` reported as "harder to exploit"; if A and S are flat or negative, the next step is one mechanism at a time.
+
+  - **Run** (WSL, 2026-11-30): stopped by hand at iteration 174 (3.7 h, 69 s an iteration). The in-run scorecard (1,560 games against the reference decks, all three pilots, weighted as the league draws them) went from 0.677 at the start (ppo5 itself) to its best, 0.767, at iteration 80, then 0.756 and 0.762 at 120 and 160. Against ppo5 it rose from 0.512 to 0.665 at iteration 80 and fell back to 0.627; against ppo3 it kept rising (0.794 to 0.842). The drift to ppo5 sat at 0.026–0.029 against the 0.02 target from about iteration 100, with the controller holding it there: the same stall as ppo5's. Abilities 1.30–1.40 a minute throughout. Weakest decks at every scorecard: Golem (48–59%), Lavaloon, Mega Knight.
+  - **Exit test** (2026-12-01, `runs/exit/20261201-004038-ppo6-ct0.7-tt0.3-vs-ppo5-ct0.7-tt0.3.md`; 12,400 games, 41 min):
+
+    | Check | ppo6 against ppo5 | |
+    |---|---|---|
+    | A: held-out decks, held-out pilot | +0.5 points (−0.9 to +2.0) | fail |
+    | B: held-out decks, training pilot (ppo5) | +3.5 points (+0.6 to +6.4) | reported |
+    | C: mirror | 54.5% (49.6% to 59.3%), 400 games | fail |
+    | D: behaviour | every measure and card inside the human range; plays 9.57 a minute, abilities 1.30 | pass |
+    | S: held-out decks, strong pilot (ppo4) | +2.9 points (+0.1 to +5.8) | reported |
+
+    - Scores on the same 2,000 held-out games: against the held-out pilot ppo6 93.8%, ppo5 93.2% (A is at its ceiling, as expected); against ppo4 49.4% and 46.4%.
+    - **Result: not a pass.** Under the rule: A fails, D passes, and S is above 0, but only just (its interval starts at +0.1). So ppo5 stays the M3 model, and whether S should replace A as the required check is for the user to decide. ppo6's gain is small and real against the strong and training pilots (+3 to +3.5 points), and the mirror leans its way without reaching significance.
 
   - **Run** (WSL, 2026-11-30): stopped by hand at iteration 174 (3.7 h, 69 s an iteration). The in-run scorecard (1,560 games against the reference decks, all three pilots, weighted as the league draws them) went from 0.677 at the start (ppo5 itself) to its best, 0.767, at iteration 80, then 0.756 and 0.762 at 120 and 160. Against ppo5 it rose from 0.512 to 0.665 at iteration 80 and fell back to 0.627; against ppo3 it kept rising (0.794 to 0.842). The drift to ppo5 sat at 0.026–0.029 against the 0.02 target from about iteration 100, with the controller holding it there: the same stall as ppo5's. Abilities 1.30–1.40 a minute throughout. Weakest decks at every scorecard: Golem (48–59%), Lavaloon, Mega Knight.
   - **Exit test** (2026-12-01, `runs/exit/20261201-004038-ppo6-ct0.7-tt0.3-vs-ppo5-ct0.7-tt0.3.md`; 12,400 games, 41 min):
@@ -239,6 +281,7 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
 
 **M4. Search**
 - Exit: measured win-rate gain and decision latency.
+- Deferred (2026-11-30): decided after ppo7. If built, the human-regularised form: only when the model has chosen to play, its own top card-and-tile choices are tried in forked battles with both sides playing, opponent hands dealt from the belief head, and chosen by value blended with the policy's probability (piKL). crforge's cheap lookahead, where both sides wait, ignores the opponent's reply.
 
 **M5. Ablations, demo and write-up**
 - Remove one idea at a time: lost-game data, hand belief, matchup weighting, KL anchor, search.

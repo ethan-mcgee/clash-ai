@@ -293,3 +293,114 @@ def test_several_pilots_and_the_snapshot_history_play_score_and_resume(tmp_path,
     steps = [e.step for e in board.Scalars("speed/rollout_s")]
     assert sorted(set(steps)) == list(range(26))  # each iteration once, across the resumes
     assert [e.step for e in board.Scalars("scorecard/score")] == [0]
+
+
+def _start_checkpoint(tmp_path, metadata, spec, name="start", seed=0):
+    net = _net(spec)
+    torch.manual_seed(seed)
+    for prm in net.parameters():
+        prm.data += 0.01 * torch.randn_like(prm)
+    (tmp_path / name).mkdir()
+    path = tmp_path / name / "best.pt"
+    torch.save({"model": net.state_dict(), "description": net.describe(), "step": 0,
+                "metadata": metadata}, path)
+    return path
+
+
+@needs_rows
+@pytest.mark.engine
+@pytest.mark.skipif(not (paths.data_root() / "dataset/all-screen-team0-v0-t0-prefix").exists(),
+                    reason="the labelled human battles are not here")
+def test_ppo7s_options_together_play_train_log_and_resume(tmp_path, monkeypatch):
+    """The exact two-part penalty, behaviour limits narrow enough to act, imitation on human
+    battles and the critic's correction, on together: each logs its numbers, the limits switch on
+    after the warm-up, and all of it resumes from last.pt."""
+    import json
+
+    from clashai.model.spec import Spec
+    from clashai.train import ppo
+
+    metadata = json.loads((ROWS / "metadata.json").read_text())
+    spec = Spec.from_metadata(metadata)
+    start = _start_checkpoint(tmp_path, metadata, spec)
+    # Bands no untrained network meets: abilities 5-6 a minute, the first play at 0.1-0.2 s.
+    measure = {"plays_per_min": (8.0, 13.0), "abilities_per_min": (5.0, 6.0),
+               "full_elixir_share": (0.0, 0.1), "first_play_s": (0.1, 0.2)}
+    human = {m: {"p10": lo, "p50": (lo + hi) / 2, "p90": hi} for m, (lo, hi) in measure.items()}
+    human["card_share"] = {"Log": 0.12}
+    report = tmp_path / "exit.json"
+    report.write_text(json.dumps({"human": human, "candidate_behaviour": human}))
+    monkeypatch.setattr(paths, "runs_dir", lambda: tmp_path)
+    common = ["--name", "ppo7", "--init", str(start), "--device", "cpu", "--envs", "8",
+              "--steps", "64", "--minibatch", "128", "--critic-warmup", "2",
+              "--snapshot-every", "2", "--eval-seeds", "0", "--mirror-share", "0",
+              "--threads", "2", "--lr", "1e-9", "--tensorboard", "--kl-exact",
+              "--behaviour-limits", str(report), "--bc-coef", "0.5", "--bc-every", "2",
+              "--critic-hidden"]
+    ppo.main([*common, "--iters", "16"])
+    run = tmp_path / "ppo" / "ppo7"
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert len(rows) == 16
+    for r in rows:
+        assert np.isfinite(r["explained_variance_plain"])
+        assert np.isfinite(r["explained_variance_hidden"])
+    policy = [r for r in rows if not r["warmup"]]
+    for r in policy:
+        assert r["kl_type"] >= -1e-6 and r["kl_tile"] >= -1e-6
+        assert np.isfinite(r["kl_type_plays"]) and np.isfinite(r["kl_type_waits"])
+        assert r["bc_type_nll"] > 0 and r["bc_tile_nll"] >= 0
+        assert r["kl_coef_type"] > 0 and r["kl_coef_tile"] > 0
+    assert all(not r["limits"] for r in rows if r["warmup"])
+    assert set(policy[0]["limits"]) >= {"abilities_per_min", "first_play_s", "card:Log"}
+    games = sum(r["limit_games"] > 0 for r in rows)
+    if games:  # a limit acts once games have finished outside its band
+        assert any(x["multiplier"] for r in policy for x in r["limits"].values())
+
+    last = torch.load(run / "last.pt", weights_only=False)
+    assert set(last["kl_coefs"]) == {"type", "tile"} and last["limits"]["bands"]
+    assert last["hidden_state"]["decided"]
+    ppo.main([*common, "--iters", "18", "--resume"])
+    again = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert len(again) == 18
+    assert again[16]["kl_coef_type"] == pytest.approx(last["kl_coefs"]["type"])
+    assert set(again[16]["limits"]) == set(policy[0]["limits"])
+
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+    board = EventAccumulator(str(run / "tensorboard"))
+    board.Reload()
+    tags = set(board.Tags()["scalars"])
+    assert {"policy/kl_type", "policy/kl_tile", "human/bc_type_nll",
+            "critic/explained_variance_hidden", "limits/abilities_per_min/multiplier",
+            "limits/card_Log/hi"} <= tags
+
+
+@needs_rows
+@pytest.mark.engine
+def test_an_exploiter_plays_the_replays_decks_against_its_frozen_target(tmp_path, monkeypatch):
+    """Exploit mode: every game is the learner on a replay deck against the target on Piggies EQ,
+    the scorecard reverses the sides, and the human limits are refused."""
+    import json
+
+    from clashai.model.spec import Spec
+    from clashai.train import ppo
+
+    metadata = json.loads((ROWS / "metadata.json").read_text())
+    spec = Spec.from_metadata(metadata)
+    target = _start_checkpoint(tmp_path, metadata, spec, "target")
+    monkeypatch.setattr(paths, "runs_dir", lambda: tmp_path)
+    common = ["--name", "exploit", "--init", str(target), "--exploit", str(target),
+              "--device", "cpu", "--envs", "8", "--steps", "64", "--minibatch", "128",
+              "--critic-warmup", "1", "--snapshot-every", "2", "--eval-seeds", "1",
+              "--eval-every", "100", "--mirror-share", "0", "--threads", "2", "--lr", "1e-9",
+              "--kl-coef", "0", "--kl-target", "0"]
+    with pytest.raises(SystemExit):
+        ppo.main([*common, "--iters", "1", "--kl-exact"])
+    ppo.main([*common, "--iters", "12"])
+    run = tmp_path / "ppo" / "exploit"
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    assert sum(r["games"] for r in rows) > 0
+    assert all(r["piggies_plays_per_minute"] == 0 for r in rows)  # the learner never has Piggies
+    assert all(r["mirror_games"] == 0 and r["self_play_games"] == 0 for r in rows)
+    start = json.loads((run / "evals.jsonl").read_text().splitlines()[0])
+    assert start["games"] == 13 * 2

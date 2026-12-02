@@ -56,7 +56,7 @@ Why not FirstLight: the server-side content it pins can no longer be downloaded.
 | Reward rules | Win/loss plus potential-based tower shaping; KL anchor to human play |
 | Narrow data | Wins and losses, outcome-weighted; lane mirroring; a generalist pretrained on all replays |
 | No hand model | A belief head over the opponent's unseen cards, used by the policy and by search |
-| No search | Forked rollouts with opponent hands dealt from the belief; distilled back |
+| No search | Planned: forked rollouts with opponent hands dealt from the belief (deferred until after ppo7; see below) |
 | Live play | Offline only |
 
 ## Data
@@ -67,3 +67,43 @@ Why not FirstLight: the server-side content it pins can no longer be downloaded.
 | [VanguardX101/IL_Replay](https://huggingface.co/datasets/VanguardX101/IL_Replay) | 252,238 replays, mid-2026, older game version, no licence stated | Not used: wrong data version for crforge |
 
 Both are anonymised scrapes of RoyaleAPI replays. Neither is redistributed by this repository.
+
+## Ideas from outside Clash Royale (2026-11-30)
+
+After ppo5, three searches looked past Clash Royale projects for ways to improve the model, the data and the training: game-AI systems and human-like play, RL training methods (including RL fine-tuning of language models), and imitation data and models. About 80 sources were opened. Each idea was then checked against this project's code and data.
+
+**The main finding.** PPO isn't what limits a run here: updates are tiny (approximate KL 0.001 per update, under 1% of actions clipped). The human-likeness penalty is. Each run stops improving once its drift from the reference reaches the target. That penalty is also a blunt version: one number per decision, estimated from the action taken alone.
+
+### Taken up in ppo7
+
+| Idea | Evidence | Source |
+|---|---|---|
+| Limit the specific behaviours that drift (plays, abilities, elixir, first play, each card's rate) rather than everything, then loosen the blanket penalty | AlphaStar: human-statistic targets on top of a KL penalty, test Elo 1400 → 1540. Gran Turismo Sophy: small penalties closed etiquette loopholes; too large made it timid | [AlphaStar, Nature 2019](https://storage.googleapis.com/deepmind-media/research/alphastar/AlphaStar_unformatted.pdf); [Sony AI](https://ai.sony/blog/dont-cross-that-line-how-our-ai-agent-learned-sportsmanship) |
+| Hold each limit with a proportional-integral controller, not a plain multiplier | Plain multipliers oscillate and overshoot; PI control widened the return-cost frontier on Safety Gym | [Stooke et al. 2020](https://arxiv.org/abs/2007.03964) |
+| The exact divergence to the reference, split into timing and card choice versus tile | Single-sample KL estimates used as a loss are noisy or biased | [Rethinking KL regularization in RLHF, 2025](https://arxiv.org/abs/2510.01555) |
+| Keep an imitation loss on human replays during RL | NetHack: kickstarting and replayed imitation roughly doubled the best neural score, by stopping forgetting; EWC did poorly | [Wołczyk et al., ICML 2024](https://arxiv.org/abs/2402.02868) |
+| The critic sees the opponent's hidden hand during training | AlphaStar ablation: 82% win rate with opponent information in the value function, 22% without | AlphaStar, Methods |
+| Exploiters: an agent trained only to beat the current one, as an opponent and as a measure | AlphaStar: test Elo 1540 → 1693 → 1824 as main and league exploiters were added. ByteRL (Hearthstone-like) and approximate exploitability expose strong-looking agents | AlphaStar; [ByteRL](https://arxiv.org/html/2404.16689v1); [Timbers et al.](https://arxiv.org/abs/2004.09677) (abstract) |
+
+### Kept for later
+
+| Idea | Why later |
+|---|---|
+| Human-regularised search at play time: the policy's own top choices, tried in forked battles with both sides playing, chosen by value blended with the policy (piKL) | The only method shown to raise strength and human-likeness together ([piKL](https://arxiv.org/abs/2112.07544), [Diplodocus](https://arxiv.org/abs/2210.05492), [Allie](https://arxiv.org/abs/2410.03893)), and AlphaStar Unplugged's best agent used it at inference. But a large build, slow to evaluate, and it doesn't improve the network. Decided after ppo7. crforge's cheap lookahead (both sides wait) is a weak judge: it ignores replies |
+| Distilling search into the network (expert iteration) | Only if search helps. [Gumbel MuZero](https://openreview.net/forum?id=bERaNdoegnO) targets learn with few simulations; MCTS during training collapsed AlphaStar Unplugged's policy |
+| Averaged weights for the kept model | +32–65 Elo in [a 2026 Generals.io study](https://arxiv.org/html/2606.23348); small, one source |
+| Timing as "wait N ticks" (a delay head) | Timing is half of the imitation loss, and AlphaStar predicts delays. A rebuild of the action space and of imitation |
+| Offline actor-critic on the replays | [AlphaStar Unplugged](https://arxiv.org/abs/2308.03526): behaviour cloning Elo 1380, offline actor-critic 1548. A week or more of work |
+| A scaling curve for imitation (3 sizes × 3 data fractions) | Whether more replays or a bigger model would help ([NetHack scaling laws](https://arxiv.org/abs/2307.09423)) |
+| Policy conditioned on the penalty's strength | [Diplodocus](https://arxiv.org/abs/2210.05492): one run gives a strength–humanness curve |
+
+### Ranked low
+
+- **Conditioning on player skill** ([Maia-2](https://arxiv.org/abs/2409.20553)): the replays are 77% Ultimate Champion and 23% Royal Champion, anonymised, with no ratings.
+- **Fine-tuning on top players' wins or on the deck's own games** (AlphaStar Unplugged): the replays are already top-ladder, and an imitation specialist was already tried.
+- **Learned world models** (MuZero, DreamerV3): crforge is an exact, forkable simulator.
+- **Return-conditioned imitation** (Decision Transformer): learns from luck in stochastic games ([Paster et al.](https://arxiv.org/abs/2205.15967)).
+- **Bigger PPO steps, more critic epochs, LLM-RL tweaks** (DAPO, GRPO): the anchor is the limit, the critic already explains 0.93–0.96 of the variance, and removing KL is what made ppo4 drift.
+- **CFR, ReBeL, PSRO, full population training:** tuned PPO matched them in [a large 2026 comparison](https://arxiv.org/abs/2502.08938), and one GPU can't run a population.
+
+Some sources were read only as abstracts (piKL, Allie, approximate exploitability) or through a lab's blog (Gran Turismo Sophy's Nature paper is paywalled).

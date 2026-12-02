@@ -82,6 +82,15 @@ from ..model.grouped import encode_groups, seat_groups
 from ..model.policy import load_net
 from ..model.spec import unpack_masks
 from ..sim.env import make_vector
+from .anchor import (
+    GameWindow,
+    HumanReplays,
+    Limits,
+    decisions_per_minute,
+    exact_kl,
+    limit_rewards,
+)
+from .hidden import HIDDEN_INTS, HiddenCorrection, corrected_value, hidden_ints
 from .league import League, opponent_decks
 from .longrun import keep_awake
 from .recurrent import Seats, batch_memory, join, sequence_rows, split_state
@@ -96,7 +105,7 @@ TOWERS = ("king", "left", "right")
 # -- the network on observations --------------------------------------------------------------
 
 
-LEAGUE, MIRROR, SELF_PLAY = 0, 1, 2  # a game's opponent: see the module notes
+LEAGUE, MIRROR, SELF_PLAY, EXPLOIT = 0, 1, 2, 3  # a game's opponent: see the module notes
 
 def _type_logits(net, out, mask):
     type_mask = net.spec.type_mask(mask)
@@ -126,19 +135,23 @@ def sample(net, out, mask, generator=None):
     return spec.encode(kind, tile), logp
 
 
-def evaluate_actions(net, out, mask, actions):
+def evaluate_actions(net, out, mask, actions, parts: bool = False):
     """Log-probabilities of ``actions`` and the policy's entropy (the type's, plus the tile's
-    where a card is played)."""
+    where a card is played). With ``parts``, also the log-probabilities over each decision's types
+    ``(B, T)``, the rows that play a card, and over that card's tiles on them ``(P, tiles)``."""
     spec = net.spec
     kind, tile = spec.decode(actions)
     type_logp = torch.log_softmax(_type_logits(net, out, mask), -1)
     logp = type_logp.gather(1, kind[:, None]).squeeze(1)
     entropy = -(type_logp.exp() * type_logp).sum(1)
     rows = torch.nonzero((kind >= 1) & (kind <= spec.hand_slots)).squeeze(1)
+    tile_logp = type_logp.new_zeros((0, spec.tiles))
     if rows.numel():
         tile_logp = torch.log_softmax(_tile_logits(net, out, mask, rows, kind[rows] - 1), -1)
         logp = logp.index_add(0, rows, tile_logp.gather(1, tile[rows, None]).squeeze(1))
         entropy = entropy.index_add(0, rows, -(tile_logp.exp() * tile_logp).sum(1))
+    if parts:
+        return logp, entropy, (type_logp, rows, tile_logp)
     return logp, entropy
 
 
@@ -249,8 +262,12 @@ TB_SECTIONS = {
     "score": ("score", "score_by_frequency", "games", "mirror_score", "mirror_games",
               "self_play_score", "self_play_games", "self_play_piggies_games", "game_seconds"),
     "behaviour": ("plays_per_minute", "piggies_plays_per_minute", "piggies_abilities_per_minute"),
-    "critic": ("explained_variance", "result_sign_acc", "result_mse", "value_loss"),
-    "policy": ("kl_ref", "kl_coef", "approx_kl", "clip_frac", "entropy", "policy_loss"),
+    "critic": ("explained_variance", "result_sign_acc", "result_mse", "value_loss",
+               "explained_variance_plain", "explained_variance_hidden", "value_loss_hidden"),
+    "policy": ("kl_ref", "kl_coef", "approx_kl", "clip_frac", "entropy", "policy_loss",
+               "kl_type", "kl_tile", "kl_type_plays", "kl_type_waits", "kl_coef_type",
+               "kl_coef_tile"),
+    "human": ("bc_type_nll", "bc_tile_nll", "limit_games"),
     "speed": ("rollout_s", "update_s", "minutes", "decisions"),
 }
 """TensorBoard's sections for the metrics of an iteration; any other number goes under "other"."""
@@ -262,10 +279,12 @@ def tensorboard_scalars(row: dict) -> dict[str, float]:
     section = {key: sec for sec, keys in TB_SECTIONS.items() for key in keys}
     out = {}
     for key, val in row.items():
-        if key == "by_pilot":
+        if key in ("by_pilot", "limits"):
+            prefix = "pilot" if key == "by_pilot" else "limits"
             for name, x in val.items():
-                out.update({f"pilot/{name}/{k}": float(v) for k, v in x.items()
-                            if isinstance(v, (int, float))})
+                out.update({f"{prefix}/{name.replace(':', '_')}/{k}": float(v)
+                            for k, v in x.items()
+                            if isinstance(v, (int, float)) and not isinstance(v, bool)})
         elif isinstance(val, (int, float)) and not isinstance(val, bool) and key != "iteration":
             out[f"{section.get(key, 'other')}/{key}"] = float(val)
     return out
@@ -299,15 +318,19 @@ class Evaluator:
     piloted by each league pilot, on fixed seeds, 2 games each (both seats). The score is the
     pilots' scores weighted as the league draws them; with one pilot, the plain mean over decks.
 
-    ``pilots`` is ``[(path, weight, name)]``."""
+    ``pilots`` is ``[(path, weight, name)]``. With ``exploit``, the sides swap: the checkpoint
+    pilots each reference deck against the one pilot (the exploited target) playing Piggies EQ,
+    and the score is the checkpoint's."""
 
-    def __init__(self, pilots: list[tuple[str, float, str]], seeds: int, threads: int | None):
+    def __init__(self, pilots: list[tuple[str, float, str]], seeds: int, threads: int | None,
+                 exploit: bool = False):
         from ..model.policy import NetPolicy
 
         self.opponents = [(NetPolicy(path, name=name), weight, name)
                           for path, weight, name in pilots]
         self.seeds = list(range(EVAL_SEEDS[0], EVAL_SEEDS[0] + seeds))
         self.threads = threads
+        self.exploit = exploit
 
     def __call__(self, checkpoint: str) -> dict:
         from ..decks import REFERENCE_DECKS
@@ -316,7 +339,8 @@ class Evaluator:
 
         policy = NetPolicy(checkpoint, name="learner")
         # Every deck against every pilot side by side in one vector.
-        matches = [(Side(policy, PIGGIES_EQ), Side(opponent, d))
+        matches = [(Side(policy, d), Side(opponent, PIGGIES_EQ)) if self.exploit
+                   else (Side(policy, PIGGIES_EQ), Side(opponent, d))
                    for opponent, _, _ in self.opponents for d in REFERENCE_DECKS.values()]
         played = play_matches(matches, self.seeds, threads=self.threads)
         total = sum(weight for _, weight, _ in self.opponents)
@@ -352,6 +376,32 @@ def main(argv: list[str] | None = None) -> None:
                         "evenly (recent), or --pool drawn from the start and every snapshot, "
                         "most often those the learner does worst against (pfsp), redrawn as "
                         "each snapshot is added")
+    p.add_argument("--kl-exact", action="store_true",
+                   help="hold the exact divergence to the reference, in two parts with targets of "
+                        "their own: the decision's type (wait, which card, an ability) and the "
+                        "tile of a card played, in place of --kl-target's single sampled number")
+    p.add_argument("--kl-target-type", type=float, default=0.01,
+                   help="with --kl-exact: the type part's target, per decision")
+    p.add_argument("--kl-target-tile", type=float, default=0.05,
+                   help="with --kl-exact: the tile part's target, per card played")
+    p.add_argument("--behaviour-limits", metavar="EXIT_JSON",
+                   help="hold the learner's Piggies EQ behaviour inside the human bands: the exit "
+                        "test's JSON report whose candidate is --init gives the starting model's "
+                        "exit-test levels (see clashai.train.anchor.Limits)")
+    p.add_argument("--bc-coef", type=float, default=0.0,
+                   help="weight of an imitation loss on human battles in the policy update "
+                        "(every --bc-every minibatches; 0: none)")
+    p.add_argument("--bc-every", type=int, default=4)
+    p.add_argument("--bc-dataset", default="dataset/all-screen-team0-v0-t0-prefix",
+                   help="the labelled human battles for --bc-coef, under <data>")
+    p.add_argument("--critic-hidden", action="store_true",
+                   help="a correction to the critic from the opponent's hand, next card and "
+                        "elixir (training only); used after the warm-up if it explains the "
+                        "returns at least as well as the plain critic")
+    p.add_argument("--exploit", metavar="TARGET",
+                   help="exploit mode: the learner pilots the replays' decks against TARGET "
+                        "(frozen) playing Piggies EQ, every game; give --init TARGET and "
+                        "--kl-coef 0 --kl-target 0. Its scorecard is its win rate against TARGET")
     p.add_argument("--resume", action="store_true", help="carry on from the run's last.pt")
     p.add_argument("--tensorboard", action="store_true",
                    help="also write every iteration's metrics and every scorecard to "
@@ -412,6 +462,15 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("--patience needs the in-run scorecard (--eval-seeds)")
     if args.eval_seeds and args.eval_every % args.snapshot_every:
         raise SystemExit("--eval-every must be a multiple of --snapshot-every: it scores snapshots")
+    if args.exploit:
+        if args.mirror_share or args.self_play_share or args.pilots:
+            raise SystemExit("--exploit plays every game against its target: no --mirror-share, "
+                             "--self-play-share or --pilots")
+        if args.kl_coef or args.kl_target or args.kl_exact or args.behaviour_limits \
+                or args.bc_coef:
+            raise SystemExit("--exploit trains without any human limit: give --kl-coef 0 "
+                             "--kl-target 0, and no --kl-exact, --behaviour-limits or --bc-coef")
+        args.reference = args.exploit
 
     keep_awake()  # a run of hours; Windows would otherwise sleep under it
     out_dir = paths.runs_dir() / "ppo" / args.name
@@ -485,9 +544,33 @@ def main(argv: list[str] | None = None) -> None:
     best_eval = -1.0
     best_mark, stale = -1.0, 0  # for --patience: the best by --min-gain, and scorecards since
     elapsed = 0.0
+    # --kl-exact: the two parts' weights.
+    kl_coefs = {"type": args.kl_coef, "tile": args.kl_coef}
+    # --behaviour-limits: the limits, and the learner's last Piggies EQ games measured.
+    limits, window = Limits(), GameWindow()
+    limit_exit = None
+    if args.behaviour_limits:
+        with open(args.behaviour_limits, encoding="utf-8") as f:
+            report = json.load(f)
+        limit_exit = {"human": report["human"], "start": report["candidate_behaviour"]}
+    # --critic-hidden: the correction, and whether the run uses it (decided after the warm-up).
+    correction = correction_opt = None
+    hidden_state = {"use": False, "decided": False}
+    if args.critic_hidden:
+        correction = HiddenCorrection(spec.vocab, critic_net.config.d).to(device)
+        correction_opt = torch.optim.AdamW(correction.parameters(), lr=args.critic_lr,
+                                           betas=(0.9, 0.999), eps=1e-5, weight_decay=0.0)
     if resume:
         opt.load_state_dict(resume["optimizer"])
         critic_opt.load_state_dict(resume["critic_optimizer"])
+        kl_coefs.update(resume.get("kl_coefs", {}))
+        if resume.get("limits"):
+            limits.load_state_dict(resume["limits"])
+        window.load_state_dict(resume.get("window", []))
+        if correction is not None and resume.get("correction"):
+            correction.load_state_dict(resume["correction"])
+            correction_opt.load_state_dict(resume["correction_optimizer"])
+            hidden_state.update(resume["hidden_state"])
         saved = resume.get("leagues") or [[reference_path, resume["league"]]]  # older runs: one
         for path, state in saved:
             for p in pilot_paths:
@@ -516,7 +599,8 @@ def main(argv: list[str] | None = None) -> None:
     v.set_autoreset_seeds(EVAL_SEEDS[1] + 1, 2**31 - 1)
     slot_evo = s.slot_evolution
     piggies_slots = PIGGIES_EQ.slots(slot_evo)
-    evaluator = Evaluator(league_pilots, args.eval_seeds, args.threads) if args.eval_seeds else None
+    evaluator = Evaluator(league_pilots, args.eval_seeds, args.threads,
+                          exploit=bool(args.exploit)) if args.eval_seeds else None
 
     # Each battle's current game: the learner's seat, its opponent and how it was drawn.
     seat = rng.integers(0, 2, n)
@@ -546,6 +630,9 @@ def main(argv: list[str] | None = None) -> None:
         kind)."""
         u = rng.random()
         seat_i = int(rng.integers(0, 2))
+        if args.exploit:  # the learner on a replay deck, the target on Piggies EQ
+            mine = int(rng.choice(len(decks), p=replay_freq))
+            return seat_i, -1, reference_path, 1.0, mine, EXPLOIT
         if u < args.mirror_share + args.self_play_share:
             snapshots, snap_p = snapshot_choice
             snap = snapshots[rng.integers(len(snapshots))] if snap_p is None else \
@@ -586,7 +673,7 @@ def main(argv: list[str] | None = None) -> None:
 
     def pilot_index(path: str, kind_i: int) -> int:
         """Which league pilot plays a game: its index in --pilots, -1 for a snapshot's game."""
-        return pilot_paths.index(path) if kind_i == LEAGUE else -1
+        return pilot_paths.index(path) if kind_i in (LEAGUE, EXPLOIT) else -1
 
     pid = np.array([pilot_index(pilot[i], kind[i]) for i in range(n)])
 
@@ -611,6 +698,29 @@ def main(argv: list[str] | None = None) -> None:
         "prev_card": np.zeros((steps, n), np.int64),
         "since": np.zeros((steps, n), np.int64),
     }
+    types = 1 + spec.hand_slots + (spec.actions - spec.first_ability)
+    if args.kl_exact:
+        # The reference's log-probabilities over each decision's type; its tiles' for the card the
+        # learner played are kept per step, only on the rows that played one.
+        buf["ref_type"] = np.zeros((steps, n, types), np.float32)
+    ref_tiles: list = []  # per step: (rows, (P, tiles) float32)
+    if args.critic_hidden:
+        buf["hidden"] = np.zeros((steps, n, HIDDEN_INTS), np.int32)
+        buf["values_plain"] = np.zeros((steps, n), np.float32)
+    # --behaviour-limits: each battle's Piggies EQ game as the exit test measures it.
+    tracker = None
+    if args.behaviour_limits:
+        from ..eval.behaviour import Behaviour
+        from ..sim.env import DECISION_TICKS
+
+        tracker = Behaviour(spec.header, v.vocabulary, spec.hand_slots, spec.tiles,
+                            spec.first_ability, DECISION_TICKS, n)
+        hand_cols = np.asarray(spec.header["hand_card"][:spec.hand_slots])
+        elixir_col = spec.header["elixir"][0]
+        limit_cards = sorted(PIGGIES_EQ.cards)
+    human = HumanReplays(paths.data_root() / args.bc_dataset, 32, 16, args.seed + start_iter,
+                         device) if args.bc_coef else None
+    hidden_evs: list = []  # --critic-hidden: (plain, corrected) explained variance an iteration
     # Memory per battle: the learner's seat as the learner reads it and as the reference reads
     # it, and the opponent's seat as its pilot (the reference or a snapshot) reads it.
     seats_own = Seats(n, net.config.lstm, spec, device)
@@ -675,21 +785,35 @@ def main(argv: list[str] | None = None) -> None:
         header, groups, inverse = seat_groups(obs, spec, k, device)
         return run(model, header, groups, inverse, memory), header
 
-    @torch.no_grad()
-    def values_of(obs: np.ndarray) -> np.ndarray:
-        """The critic's values of ``(B, seat_ints)`` observations, in batches."""
-        out = np.zeros(len(obs), np.float32)
-        for a in range(0, len(obs), 4096):
-            o, _ = forward(critic_net, obs[a:a + 4096])
-            out[a:a + 4096] = (o["value"].float() * value_scale).cpu().numpy()
-        return out
+    def critic_out(o: dict, hidden: np.ndarray | None) -> tuple[np.ndarray, np.ndarray | None]:
+        """The plain value of the critic's output, and with --critic-hidden the corrected one."""
+        plain = (o["value"].float() * value_scale).cpu().numpy()
+        if correction is None or hidden is None:
+            return plain, None
+        h = torch.from_numpy(hidden).to(device)
+        return plain, (corrected_value(critic_net, o, correction, h) * value_scale).cpu().numpy()
 
     @torch.no_grad()
-    def values_in_order(obs_flat: np.ndarray, flat: dict) -> np.ndarray:
+    def values_of(obs: np.ndarray, hidden: np.ndarray | None = None):
+        """The critic's values of ``(B, seat_ints)`` observations, in batches: the plain values,
+        and the corrected ones (None without --critic-hidden)."""
+        out = np.zeros(len(obs), np.float32)
+        out_h = np.zeros(len(obs), np.float32) if correction is not None else None
+        for a in range(0, len(obs), 4096):
+            o, _ = forward(critic_net, obs[a:a + 4096])
+            p, h = critic_out(o, None if hidden is None else hidden[a:a + 4096])
+            out[a:a + 4096] = p
+            if out_h is not None:
+                out_h[a:a + 4096] = h
+        return out, out_h
+
+    @torch.no_grad()
+    def values_in_order(obs_flat: np.ndarray, flat: dict):
         """A recurrent critic's values of a rollout, ``(steps, n)``: sequence by sequence in
         order, its state carried on from the rollout before and kept at each sequence's start
-        for the update."""
+        for the update. The plain values, and the corrected ones (None without --critic-hidden)."""
         out = np.zeros(steps * n, np.float32)
+        out_h = np.zeros(steps * n, np.float32) if correction is not None else None
         per = max(1, 4096 // seq)
         for j in range(blocks):
             crit_state[0][j], crit_state[1][j] = crit[0].cpu().numpy(), crit[1].cpu().numpy()
@@ -699,21 +823,24 @@ def main(argv: list[str] | None = None) -> None:
                 memory = batch_memory(flat, rows, len(lanes),
                                       (crit[0][a:a + per], crit[1][a:a + per]), device)
                 o, _ = forward(critic_net, obs_flat[rows], memory)
-                out[rows] = (o["value"].float() * value_scale).cpu().numpy()
+                p, h = critic_out(o, flat["hidden"][rows] if out_h is not None else None)
+                out[rows] = p
+                if out_h is not None:
+                    out_h[rows] = h
                 crit[0][a:a + per] = o["state"][0][0].float()
                 crit[1][a:a + per] = o["state"][1][0].float()
-        return out.reshape(steps, n)
+        return out.reshape(steps, n), None if out_h is None else out_h.reshape(steps, n)
 
     @torch.no_grad()
-    def values_next(obs: np.ndarray) -> np.ndarray:
+    def values_next(obs: np.ndarray, hidden: np.ndarray | None = None):
         """The critic's values of the decisions the rollout stopped before (its state is not
-        moved on: the next rollout values them again as its first rows)."""
+        moved on: the next rollout values them again as its first rows): plain, and corrected."""
         if not critic_net.config.lstm:
-            return values_of(obs)
+            return values_of(obs, hidden)
         memory = {"lanes": n, "first": seats_own.fresh.clone(),
                   "state": (crit[0][None], crit[1][None]), **seats_own.hist}
         o, _ = forward(critic_net, obs, memory)
-        return (o["value"].float() * value_scale).cpu().numpy()
+        return critic_out(o, hidden)
 
     def run_eval(label: str, checkpoint: str, it: int) -> float:
         t = time.time()
@@ -751,6 +878,7 @@ def main(argv: list[str] | None = None) -> None:
             # pilot's decisions and plays: a pilot that stops playing makes wins cheap.
             piggies = np.zeros(3, np.int64)
             pilot_acts = np.zeros((len(pilot_paths), 2), np.int64)
+            ref_tiles.clear()
             for t in range(steps):
                 obs_all = v.observations
                 masks_all = v.masks
@@ -785,8 +913,13 @@ def main(argv: list[str] | None = None) -> None:
                         a, _ = sample(reference, _rows(rout, slice(0, r)), both_mask[:r], gen)
                         opp_actions[ref_rows] = a.cpu().numpy()
                         seats_opp.update(opp_state, both_header[:r], a, ref_rows)
-                    ref_logp, _ = evaluate_actions(reference, _rows(rout, slice(r, None)),
-                                                   both_mask[r:], actions)
+                    ref_logp, _, (ref_type, ref_play, ref_tile) = evaluate_actions(
+                        reference, _rows(rout, slice(r, None)), both_mask[r:], actions,
+                        parts=True)
+                    if args.kl_exact:  # closed choices kept finite (-1e4)
+                        buf["ref_type"][t] = ref_type.clamp(min=-1e4).cpu().numpy()
+                        ref_tiles.append((ref_play.cpu().numpy(),
+                                          ref_tile.clamp(min=-1e4).float().cpu().numpy()))
                     # The reference follows the learner's seat through the learner's actions.
                     seats_shadow.update(shadow_state, both_header[r:], actions)
                     for path in sorted({pl for pl in pilot if pl != reference_path}):
@@ -805,6 +938,8 @@ def main(argv: list[str] | None = None) -> None:
                 buf["logp"][t] = logp.cpu().numpy()
                 buf["ref_logp"][t] = ref_logp.float().cpu().numpy()
                 buf["live"][t] = ~restarting
+                if args.critic_hidden:
+                    buf["hidden"][t] = hidden_ints(opp[:, :hi], spec)
                 phi_now = tower_potential(own[:, :hi], spec, args.shaping)
                 buf["phi"][t] = phi_now
                 both_actions = np.zeros((n, 2), np.int32)
@@ -815,6 +950,15 @@ def main(argv: list[str] | None = None) -> None:
                 piggies += (int(mine.sum()),
                             int((mine & (acts > 0) & (acts < spec.first_ability)).sum()),
                             int((mine & (acts >= spec.first_ability)).sum()))
+                limit_r = np.zeros(n, np.float32)
+                if tracker is not None:
+                    rows_p = np.flatnonzero(mine)
+                    if len(rows_p):
+                        played = tracker.first[rows_p] != np.iinfo(np.int64).max
+                        limit_r[rows_p] = limit_rewards(
+                            limits, own[rows_p, :hi], acts[rows_p], played, hand_cols,
+                            elixir_col, v.vocabulary, spec.tiles, spec.first_ability)
+                        tracker.add(rows_p, own[rows_p, :hi], acts[rows_p])
                 for j in range(len(pilot_paths)):
                     theirs = (pid == j) & ~restarting
                     pilot_acts[j] += (int(theirs.sum()), int((theirs & (opp_actions > 0)
@@ -828,7 +972,7 @@ def main(argv: list[str] | None = None) -> None:
                 phi_next = np.where(dones, 0.0, tower_potential(
                     v.observations[arange, seat][:, :hi], spec, args.shaping))
                 faulted = v.infos[:, s.info["fault"]] != 0
-                shaped = reward + args.gamma * phi_next - phi_now
+                shaped = reward + args.gamma * phi_next - phi_now + limit_r
                 buf["rewards"][t] = np.where(restarting | (dones & faulted), 0.0, shaped)
                 buf["results"][t] = np.where(dones & ~faulted, reward, 0.0)
                 buf["dones"][t] = dones
@@ -841,12 +985,17 @@ def main(argv: list[str] | None = None) -> None:
                 restarting[:] = False
                 for i in np.flatnonzero(dones):
                     winner = int(v.infos[i, s.info["winner"]])
+                    if tracker is not None:  # the learner's Piggies EQ game, as the exit test reads it
+                        if own_deck[i] < 0 and not faulted[i]:
+                            window.add(tracker.game(i))
+                        tracker.clear(i)
                     if not faulted[i]:
                         score = 1.0 if winner == seat[i] else 0.0 if winner == 1 - seat[i] \
                             else 0.5 if winner == s.winner_draw else None
                         if score is not None:
-                            if kind[i] == LEAGUE:
-                                leagues[pilot[i]].record(int(deck[i]), score)
+                            if kind[i] in (LEAGUE, EXPLOIT):
+                                if kind[i] == LEAGUE:
+                                    leagues[pilot[i]].record(int(deck[i]), score)
                                 finished.append((score, int(deck[i]), weight[i],
                                                  int(v.infos[i, s.info["tick"]]), int(pid[i])))
                             else:
@@ -868,11 +1017,45 @@ def main(argv: list[str] | None = None) -> None:
             # The critic values every row in one pass, and the battles as the rollout leaves them.
             flat = {key: val.reshape(steps * n, *val.shape[2:]) for key, val in buf.items()}
             obs_flat = np.concatenate([flat["header"], flat["entities"]], 1)
-            buf["values"][:] = values_in_order(obs_flat, flat) if critic_net.config.lstm \
-                else values_of(obs_flat).reshape(steps, n)
-            last_values = values_next(v.observations[arange, seat])
+            if critic_net.config.lstm:
+                plain_v, hidden_v = values_in_order(obs_flat, flat)
+            else:
+                plain_v, hidden_v = values_of(obs_flat, flat.get("hidden"))
+                plain_v = plain_v.reshape(steps, n)
+                hidden_v = None if hidden_v is None else hidden_v.reshape(steps, n)
+            end_obs = v.observations
+            last_plain, last_hidden = values_next(
+                end_obs[arange, seat],
+                hidden_ints(end_obs[arange, 1 - seat][:, :hi], spec) if correction is not None
+                else None)
+            use_hidden = correction is not None and hidden_state["use"]
+            buf["values"][:] = hidden_v if use_hidden else plain_v
+            if correction is not None:
+                buf["values_plain"][:] = plain_v
+            last_values = last_hidden if use_hidden else last_plain
             adv, ret = gae(buf["rewards"], buf["values"], buf["dones"], buf["live"],
                            last_values, args.gamma, args.lam)
+            # --kl-exact: where each played row's reference tiles are, by flat row.
+            if args.kl_exact:
+                tile_pos = np.full(steps * n, -1, np.int64)
+                tile_rows = np.concatenate([t * n + rows for t, (rows, _) in enumerate(ref_tiles)])
+                tile_pos[tile_rows] = np.arange(len(tile_rows))
+                tile_ref = np.concatenate([x for _, x in ref_tiles]) if len(tile_rows) \
+                    else np.zeros((0, spec.tiles), np.float32)
+            # --behaviour-limits: the bands from the warm-up's games, then the multipliers.
+            measured = window.measures() if tracker is not None else {}
+            if tracker is not None and not warm:
+                if not limits.ready:
+                    games = list(window.games)
+                    minutes = float(np.mean([g["minutes"] for g in games])) if games else 3.5
+                    limits.set_bands(limit_exit["human"], limit_exit["start"], measured,
+                                     limit_cards, minutes, decisions_per_minute(DECISION_TICKS))
+                    print("behaviour limits (training's units, from "
+                          f"{len(games)} warm-up games): " + ", ".join(
+                              f"{m} {lo:.3g}-{hi:.3g}" for m, (lo, hi) in limits.bands.items())
+                          + ("; WARNING: under 50 games, so the translation from the exit test "
+                             "is rough" if len(games) < 50 else ""), flush=True)
+                limits.update(measured)
 
             # How well the critic foresees the result: its value less the shaping still to come
             # (the potential, which the returns pay back) is its estimate of the result.
@@ -891,6 +1074,8 @@ def main(argv: list[str] | None = None) -> None:
             live_f = buf["live"].ravel()
             adv_f, ret_f = adv.ravel(), ret.ravel()
             stats: dict = {}
+            bc_stats: dict = {}  # --bc-coef: the human replays' loss, every --bc-every minibatches
+            bc_steps = [0]
             # A minibatch is whole sequences (restart steps inside them weigh nothing), or single
             # live decisions when nothing is recurrent.
             units = np.arange(blocks * n) if seq else np.flatnonzero(live_f)
@@ -926,6 +1111,15 @@ def main(argv: list[str] | None = None) -> None:
                     torch.nn.utils.clip_grad_norm_(critic_net.parameters(), 0.5)
                     critic_opt.step()
                     batch_stats = {"value_loss": v_loss}
+                    if correction is not None:  # on the critic's features, detached
+                        hid = torch.from_numpy(flat["hidden"][idx]).to(device)
+                        value_h = corrected_value(critic_net, out_c, correction, hid) * value_scale
+                        h_loss = mean((value_h - target) ** 2)
+                        correction_opt.zero_grad(set_to_none=True)
+                        h_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(correction.parameters(), 0.5)
+                        correction_opt.step()
+                        batch_stats["value_loss_hidden"] = h_loss
                     if not warm:
                         mask = unpack_masks(torch.from_numpy(flat["masks"][idx]).to(device),
                                             spec.actions)
@@ -939,7 +1133,8 @@ def main(argv: list[str] | None = None) -> None:
                         a = (a - centre) / (spread + 1e-8)
                         out_p = run(net, *grouped, memory_of(net, own_state))
                         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=on_gpu):
-                            logp, entropy = evaluate_actions(net, out_p, mask, acts_t)
+                            logp, entropy, (type_lp, play_rows, tile_lp) = evaluate_actions(
+                                net, out_p, mask, acts_t, parts=True)
                         logp = torch.where(w > 0, logp, old)  # a restart step: ratio 1, no part
                         ratio = torch.exp(logp - old)
                         pg = -mean(torch.min(ratio * a,
@@ -947,7 +1142,36 @@ def main(argv: list[str] | None = None) -> None:
                         d = torch.where(w > 0, ref - logp, torch.zeros_like(logp))
                         kl_ref = mean(torch.exp(d) - d - 1)
                         ent = mean(entropy)
-                        loss = pg - args.ent_coef * ent + kl_coef * kl_ref
+                        if args.kl_exact:
+                            # The exact divergence: over the type on every decision, over the
+                            # tiles of the card played on the decisions that play one.
+                            kl_rows = exact_kl(type_lp, torch.from_numpy(
+                                flat["ref_type"][idx]).to(device))
+                            kl_type = mean(kl_rows)
+                            pr = play_rows.cpu().numpy()
+                            pos = tile_pos[idx[pr]]
+                            wp = w[play_rows] * torch.from_numpy(pos >= 0).to(device).float()
+                            ref_t = torch.from_numpy(tile_ref[np.maximum(pos, 0)]).to(device)
+                            kl_tile = (wp * exact_kl(tile_lp, ref_t.float())).sum() \
+                                / wp.sum().clamp(min=1)
+                            played = torch.zeros_like(w).index_fill_(0, play_rows, 1.0)
+                            loss = pg - args.ent_coef * ent + kl_coefs["type"] * kl_type \
+                                + kl_coefs["tile"] * kl_tile
+                            batch_stats.update({
+                                "kl_type": kl_type, "kl_tile": kl_tile,
+                                "kl_type_plays": (w * played * kl_rows).sum()
+                                / (w * played).sum().clamp(min=1),
+                                "kl_type_waits": (w * (1 - played) * kl_rows).sum()
+                                / (w * (1 - played)).sum().clamp(min=1)})
+                        else:
+                            loss = pg - args.ent_coef * ent + kl_coef * kl_ref
+                        if human is not None and bc_steps[0] % args.bc_every == 0:
+                            bc_loss, bc = human.loss(net)
+                            loss = loss + args.bc_coef * bc_loss
+                            for key, val in bc.items():
+                                bc_stats[key] = bc_stats.get(key, 0.0) + float(val)
+                            bc_stats["_n"] = bc_stats.get("_n", 0) + 1
+                        bc_steps[0] += 1
                         opt.zero_grad(set_to_none=True)
                         loss.backward()
                         torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
@@ -971,12 +1195,41 @@ def main(argv: list[str] | None = None) -> None:
             gc.freeze()
             nb = max(1, stats.pop("_n", 1))
             stats = {key: val / nb for key, val in stats.items()}
-            used_kl_coef = kl_coef
+            nbc = bc_stats.pop("_n", 0)
+            stats.update({key: val / nbc for key, val in bc_stats.items()} if nbc else {})
+            used_kl_coef, used_kl_coefs = kl_coef, dict(kl_coefs)
             if not warm:
-                kl_coef = adapt_kl(kl_coef, stats["kl_ref"], args.kl_target, low=args.kl_min)
+                if args.kl_exact:
+                    kl_coefs["type"] = adapt_kl(kl_coefs["type"], stats["kl_type"],
+                                                args.kl_target_type, low=args.kl_min)
+                    kl_coefs["tile"] = adapt_kl(kl_coefs["tile"], stats["kl_tile"],
+                                                args.kl_target_tile, low=args.kl_min)
+                else:
+                    kl_coef = adapt_kl(kl_coef, stats["kl_ref"], args.kl_target, low=args.kl_min)
             live = buf["live"]
             var = float(np.var(ret[live]))
-            ev = 1 - float(np.var(ret[live] - buf["values"][live])) / var if var > 0 else 0.0
+
+            def explained(values, ret=ret, live=live, var=var):
+                return 1 - float(np.var(ret[live] - values[live])) / var if var > 0 else 0.0
+
+            ev = explained(buf["values"])
+            hidden_row = {}
+            if correction is not None:
+                ev_plain, ev_hidden = explained(buf["values_plain"]), explained(hidden_v)
+                hidden_evs.append((ev_plain, ev_hidden))
+                if it >= args.critic_warmup - 1 and not hidden_state["decided"]:
+                    # The warm-up's last 10 iterations decide whether the correction is used.
+                    recent = hidden_evs[-10:]
+                    better = np.mean([h for _, h in recent]) >= np.mean([p for p, _ in recent])
+                    hidden_state.update(use=bool(better), decided=True)
+                    print(f"  critic correction from the opponent's hand: "
+                          f"{'used' if better else 'not used (the plain critic is better)'} "
+                          f"(explained variance over the warm-up's last {len(recent)} iterations: "
+                          f"plain {np.mean([p for p, _ in recent]):.3f}, corrected "
+                          f"{np.mean([h for _, h in recent]):.3f})", flush=True)
+                hidden_row = {"explained_variance_plain": ev_plain,
+                              "explained_variance_hidden": ev_hidden,
+                              "critic_hidden_used": hidden_state["use"]}
 
             scores = np.array([f[0] for f in finished])
             w = np.array([f[2] for f in finished])
@@ -997,7 +1250,16 @@ def main(argv: list[str] | None = None) -> None:
                 "explained_variance": ev, "result_sign_acc": win_sign, "result_mse": win_mse,
                 "kl_coef": used_kl_coef, "warmup": warm,
                 "rollout_s": round(rollout_s, 1), "update_s": round(update_s, 1), **stats,
+                **hidden_row,
             }
+            if args.kl_exact:
+                row.update(kl_coef_type=used_kl_coefs["type"], kl_coef_tile=used_kl_coefs["tile"])
+            if tracker is not None:
+                row["limits"] = {
+                    name: {"measure": measured.get(name), "lo": lo, "hi": hi,
+                           "multiplier": limits.multiplier.get(name, 0.0)}
+                    for name, (lo, hi) in limits.bands.items()} if limits.ready else {}
+                row["limit_games"] = len(window.games)
             if len(pilot_paths) > 1:
                 row["by_pilot"] = {}
                 for j, (_, _, name) in enumerate(league_pilots):
@@ -1021,10 +1283,23 @@ def main(argv: list[str] | None = None) -> None:
                   + "; critic: value loss "
                   f"{stats.get('value_loss', 0):.4f}, ev {ev:.2f}, result sign "
                   f"{fmt(win_sign, '{:.0%}')}, result mse {fmt(win_mse)}"
+                  + (f" (plain {hidden_row['explained_variance_plain']:.2f}, with the "
+                     f"opponent's hand {hidden_row['explained_variance_hidden']:.2f}"
+                     f"{', used' if hidden_row['critic_hidden_used'] else ''})"
+                     if hidden_row else "")
                   + (" [critic warm-up]" if warm else
                      f"; policy: kl_ref {stats['kl_ref']:.4f} (weight {used_kl_coef:.3g}), "
                      f"approx_kl {stats['approx_kl']:.4f}, clip {stats['clip_frac']:.3f}, "
                      f"entropy {stats['entropy']:.3f}")
+                  + (f"; exact KL type {stats['kl_type']:.4f} (weight "
+                     f"{used_kl_coefs['type']:.3g}), tile {stats['kl_tile']:.4f} (weight "
+                     f"{used_kl_coefs['tile']:.3g})" if args.kl_exact and not warm else "")
+                  + (f"; human replays: type {stats['bc_type_nll']:.3f}, tile "
+                     f"{stats['bc_tile_nll']:.3f}" if "bc_type_nll" in stats else "")
+                  + ("; limits active: " + (", ".join(
+                      f"{m} {fmt(x['measure'], '{:.3g}')} ({x['multiplier']:+.2f})"
+                      for m, x in row["limits"].items() if x["multiplier"]) or "none")
+                     if row.get("limits") else "")
                   + f"; Piggies abilities/min {row['piggies_abilities_per_minute']:.2f}"
                   + "".join(f"; vs {name} {fmt(x['score'])} of {x['games']} "
                             f"(it plays {x['plays_per_minute']:.1f}/min)"
@@ -1039,7 +1314,13 @@ def main(argv: list[str] | None = None) -> None:
                      "league": league.state_dict(),
                      "leagues": [[path, leagues[path].state_dict()] for path in pilot_paths],
                      "snapshot_record": snapshot_record,
+                     "kl_coefs": kl_coefs, "limits": limits.state_dict() if limits.ready else None,
+                     "window": window.state_dict(),
                      "iteration": it, "reference": reference_path, "args": vars(args)}
+            if correction is not None:
+                state.update(correction=correction.state_dict(),
+                             correction_optimizer=correction_opt.state_dict(),
+                             hidden_state=dict(hidden_state))
             torch.save(state, out_dir / "last.pt")
             if (it + 1) % args.snapshot_every == 0:
                 snap = out_dir / "pool" / f"iter_{it + 1:05d}.pt"

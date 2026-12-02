@@ -87,3 +87,57 @@ def test_paired_difference_pairs_games_by_key_and_skips_games_without_a_result()
     sd = np.std([1.0, 0.0, 0.5], ddof=1)
     assert high - mean == pytest.approx(1.959964 * sd / np.sqrt(3))
     assert low < mean < high
+
+
+def test_zones_split_the_arena_by_depth_and_centre_or_lane():
+    from clashai.eval.behaviour import ZONES, zone_of
+
+    tiles = {(0, 9): "back_centre", (0, 0): "back_lane", (7, 2): "middle_lane",
+             (11, 6): "middle_centre", (12, 5): "front_lane", (15, 11): "front_centre",
+             (16, 17): "enemy_lane", (31, 8): "enemy_centre"}
+    got = zone_of(np.array([row * 18 + col for row, col in tiles]))
+    assert [ZONES[z] for z in got] == list(tiles.values())
+    # Left and right lanes are one zone.
+    assert zone_of(np.array([13 * 18 + 2]))[0] == zone_of(np.array([13 * 18 + 15]))[0]
+
+
+def test_placement_is_counted_per_card_summarized_and_compared():
+    from clashai.eval.behaviour import ZONES, placement_distance
+
+    tiles = 18 * 32
+    b = Behaviour(HEADER, VOCAB, 4, tiles, 1 + 4 * tiles, 5, 1)
+    bridge, back = 13 * 18 + 3, 2 * 18 + 9  # front_lane, back_centre
+    b.add(np.zeros(3, np.int64), np.array([_header(t, 0) for t in (10, 20, 30)]),
+          np.array([1 + bridge, 1 + bridge, 1 + 1 * tiles + back]))
+    g = b.game(0)
+    assert g["zones"]["Knight"][ZONES.index("front_lane")] == 2
+    assert g["zones"]["Log"][ZONES.index("back_centre")] == 1
+    s = summarize([g, g])
+    assert s["placement"]["Knight"][ZONES.index("front_lane")] == 1.0
+    assert s["placement_plays"] == {"Knight": 4, "Log": 2}
+    b.clear(0)
+    assert b.game(0)["zones"] == {}
+    half = [0.5, 0.5] + [0.0] * 6
+    assert placement_distance(half, half) == 0.0
+    assert placement_distance(half, [1.0] + [0.0] * 7) == pytest.approx(0.5)
+    assert placement_distance([1.0] + [0.0] * 7, [0.0] * 7 + [1.0]) == pytest.approx(1.0)
+
+
+def test_placement_is_reported_beside_the_baseline_and_never_fails_check_d():
+    from clashai.eval.exit_test import behaviour_check, placement_report
+
+    measure = {"p10": 1.0, "p50": 2.0, "p90": 3.0}
+    human = {m: measure for m in ("plays_per_min", "abilities_per_min", "full_elixir_share",
+                                  "first_play_s")}
+    human.update(card_share={"Log": 0.6, "Zap": 0.4},
+                 placement={"Log": [0.0, 1.0] + [0.0] * 6, "Zap": [1.0] + [0.0] * 7})
+    bot = {m: {"p50": 2.0} for m in human if m not in ("card_share", "placement")}
+    bot["card_share"] = {"Log": 0.6, "Zap": 0.4}
+    far = {**bot, "placement": {"Log": [0.0, 0.0, 1.0] + [0.0] * 5}}  # every Log elsewhere
+    assert behaviour_check(human, far, ["Log", "Zap"])[0]
+    base = {**bot, "placement": {"Log": [0.0, 0.8, 0.2] + [0.0] * 5}}
+    out, lines = placement_report(human, far, base, ["Zap", "Log"])
+    assert out["Log"] == {"candidate": pytest.approx(1.0), "baseline": pytest.approx(0.2)}
+    assert out["Zap"] == {"candidate": None, "baseline": None}  # no Zap placement measured
+    assert lines[2].startswith("| Log | back_lane 100% | 0% | 80% | 1.000 | 0.200 |")
+    assert lines[3].startswith("| Zap | back_centre 100% | - | - | - | - |")
