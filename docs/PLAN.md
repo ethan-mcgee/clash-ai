@@ -211,6 +211,15 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
     - `--exploit ppo6 --init ppo6`: a copy of ppo6 pilots the replays' decks (half by replay frequency, half toward the decks it loses with) against frozen ppo6 on Piggies EQ, every game. No human limit: `--kl-coef 0 --kl-target 0`, no mirror or self-play games.
     - 6 hours (`--hours 6`), no early stopping. Learning rate 3e-5, three times ppo5's and ppo6's: an exploiter should find weaknesses fast, and those runs' updates were tiny (approximate KL about 0.001). Otherwise as ppo6: γ 0.9997, λ 0.98, critic warm-up 60, 1,024 battles × 128 decisions, compiled.
     - Its in-run scorecard is its win rate against ppo6 over the reference decks (20 seeds × 2 seats each, every 40 iterations). The best snapshot becomes ppo7's 20% pilot; the final win rate is the exploitability baseline `exploit7` is compared with.
+    - **Result** (2026-12-01, 01:04–07:05, 360 iterations, ended at its 6 hours): win rate against ppo6 by scorecard
+
+      | Start | 80 | 120 | 160 | 200 | 240 | 280 | 320 | 360 |
+      |---:|---:|---:|---:|---:|---:|---:|---:|---:|
+      | 0.398 | 0.277 | 0.360 | 0.298 | 0.375 | 0.404 | 0.446 | 0.383 | **0.465** |
+
+      - Best: iteration 360, 0.465 over 520 games, 6.7 points above its start (about 2 standard errors). It is ppo7's exploiter pilot, and **0.465 is ppo6's exploitability baseline** for `exploit7`.
+      - The first 100 iterations of learning made it worse: it drifted fast (0.05 to 0.17 from ppo6, about 13 times ppo6's own drift from ppo5) with no gain, and a restart at 1e-5 was considered at iteration 160. From iteration 200 it climbed; its training win rate in the last iterations was 0.43–0.53. Six hours was barely enough at this learning rate.
+      - Hog 2.6 stayed at 0–2% against ppo6 throughout: whatever the exploiter found, it was not with that deck. Miner Control and Royal Giant rose from 10–20% to 28–38%.
   - **One run with everything** (the user's choice): it can't say which mechanism helped; each logs its own numbers.
   - **Decision rule, fixed before the run:** as ppo6's, plus `exploit7` winning less than `exploit6` reported as "harder to exploit"; if A and S are flat or negative, the next step is one mechanism at a time.
   - **ppo7's settings** (fixed 2026-12-01; queued to start when `exploit6`'s launcher finishes cleanly, `ppo-run.sh --after exploit6`):
@@ -246,6 +255,21 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
       - Human replays (imitation loss): 0.24 to 0.17 a decision for the type, 0.11 for the tile. The critic with the opponent's hand was kept (explained variance 0.95, plain 0.94).
       - Speed: about 80 s an iteration after the warm-up (55 s during it); the first ten iterations after each snapshot ran 6-12 s slower from about iteration 280, as battles moved from the old self-play opponents to the newly drawn ones.
     - **Exit test:** ppo7's best against ppo6's best, training pilot ppo6, strong pilot ppo4, under ppo6's rule; then `exploit7` against ppo7's best with `exploit6`'s settings.
+      - **Result** (2026-12-02, `runs/exit/20261202-082619-ppo7-ct0.7-tt0.3-vs-ppo6-ct0.7-tt0.3.md`; 12,400 games, 39 min):
+
+        | Check | ppo7 against ppo6 | |
+        |---|---|---|
+        | A: held-out decks, held-out pilot | +2.5 points (+1.2 to +3.8) | pass |
+        | B: held-out decks, training pilot (ppo6) | +8.9 points (+6.1 to +11.8) | reported |
+        | C: mirror | 71.2% (66.6% to 75.5%), 400 games | pass |
+        | D: behaviour | every measure and card inside the human range; plays 9.44 a minute, abilities 1.30 | pass |
+        | S: held-out decks, strong pilot (ppo4) | +11.6 points (+8.7 to +14.4) | reported |
+
+      - Scores on the same 2,000 held-out games: against the held-out pilot ppo7 96.3%, ppo6 93.8%; against ppo6 piloting 66.0% and 57.0%; against ppo4 60.9% and 49.4%.
+      - **Result: pass.** A, C and D pass, so under ppo6's rule ppo7's best is the new M3 model. It was tested against ppo6, not against ppo5 directly; ppo6 was level with ppo5 on A (+0.5) and ahead on S.
+      - The gain is broad: against ppo4, ppo7 is ahead of ppo6 on 19 of the 20 held-out decks and level on the other (held_20, 53%). A is near its ceiling, so B and S show the size of the gain. Its weakest held-out decks against ppo4 are held_12 (35%), held_03 (37%) and held_02 (38%).
+      - Placement (reported): every card within 0.031 of ppo6's distance from the human split except Ice Spirits (0.302 against 0.247), which ppo7 plays less often in the front lane (14%, ppo6 18%, humans 25%).
+      - `exploit7` has not run yet.
   - **The next run trains against the user's deck** (the user's choice, 2026-12-01): Evo Mega Knight, Hero Balloon, Evo Lumberjack, Electro Wizard, Tesla, Arrows, Skeleton Army, Dart Goblin (`mk_hero_balloon` in `clashai.decks.EXTRA_DECKS`; crforge's names RageBarbarian and BlowdartGoblin). Piggies EQ never meets it in the replays, nor any deck sharing six of its cards, and it is not held out. `--extra-deck mk_hero_balloon` puts it in 20% of the league's games, piloted by the league's pilots; its games stay out of the league's counts and score and are logged and scorecarded on their own.
     - Before training on it (50 games a cell, Piggies EQ against the deck piloted by each pilot, sampling as the scorecard): ppo6 0.76 against ppo6 piloting it, 0.50 against `exploit6`, 0.86 against ppo3, 0.92 against generalist-v3; ppo7's iteration 200 0.80, 0.38, 0.78, 0.92. No pilot has played this deck, so they may pilot it below a human: the user's own games with it in the visualizer are the better measure.
 
