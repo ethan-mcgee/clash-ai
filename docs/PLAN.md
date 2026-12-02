@@ -246,6 +246,21 @@ What it does **not** give us: it can't read our replay dataset directly. Its rep
       - Human replays (imitation loss): 0.24 to 0.17 a decision for the type, 0.11 for the tile. The critic with the opponent's hand was kept (explained variance 0.95, plain 0.94).
       - Speed: about 80 s an iteration after the warm-up (55 s during it); the first ten iterations after each snapshot ran 6-12 s slower from about iteration 280, as battles moved from the old self-play opponents to the newly drawn ones.
     - **Exit test:** ppo7's best against ppo6's best, training pilot ppo6, strong pilot ppo4, under ppo6's rule; then `exploit7` against ppo7's best with `exploit6`'s settings.
+      - **Result** (2026-12-02, `runs/exit/20261202-082619-ppo7-ct0.7-tt0.3-vs-ppo6-ct0.7-tt0.3.md`; 12,400 games, 39 min):
+
+        | Check | ppo7 against ppo6 | |
+        |---|---|---|
+        | A: held-out decks, held-out pilot | +2.5 points (+1.2 to +3.8) | pass |
+        | B: held-out decks, training pilot (ppo6) | +8.9 points (+6.1 to +11.8) | reported |
+        | C: mirror | 71.2% (66.6% to 75.5%), 400 games | pass |
+        | D: behaviour | every measure and card inside the human range; plays 9.44 a minute, abilities 1.30 | pass |
+        | S: held-out decks, strong pilot (ppo4) | +11.6 points (+8.7 to +14.4) | reported |
+
+      - Scores on the same 2,000 held-out games: against the held-out pilot ppo7 96.3%, ppo6 93.8%; against ppo6 piloting 66.0% and 57.0%; against ppo4 60.9% and 49.4%.
+      - **Result: pass.** A, C and D pass, so under ppo6's rule ppo7's best is the new M3 model. It was tested against ppo6, not against ppo5 directly; ppo6 was level with ppo5 on A (+0.5) and ahead on S.
+      - The gain is broad: against ppo4, ppo7 is ahead of ppo6 on 19 of the 20 held-out decks and level on the other (held_20, 53%). A is near its ceiling, so B and S show the size of the gain. Its weakest held-out decks against ppo4 are held_12 (35%), held_03 (37%) and held_02 (38%).
+      - Placement (reported): every card within 0.031 of ppo6's distance from the human split except Ice Spirits (0.302 against 0.247), which ppo7 plays less often in the front lane (14%, ppo6 18%, humans 25%).
+      - `exploit7` has not run yet.
 
   - **Run** (WSL, 2026-11-30): stopped by hand at iteration 174 (3.7 h, 69 s an iteration). The in-run scorecard (1,560 games against the reference decks, all three pilots, weighted as the league draws them) went from 0.677 at the start (ppo5 itself) to its best, 0.767, at iteration 80, then 0.756 and 0.762 at 120 and 160. Against ppo5 it rose from 0.512 to 0.665 at iteration 80 and fell back to 0.627; against ppo3 it kept rising (0.794 to 0.842). The drift to ppo5 sat at 0.026–0.029 against the 0.02 target from about iteration 100, with the controller holding it there: the same stall as ppo5's. Abilities 1.30–1.40 a minute throughout. Weakest decks at every scorecard: Golem (48–59%), Lavaloon, Mega Knight.
   - **Exit test** (2026-12-01, `runs/exit/20261201-004038-ppo6-ct0.7-tt0.3-vs-ppo5-ct0.7-tt0.3.md`; 12,400 games, 41 min):
